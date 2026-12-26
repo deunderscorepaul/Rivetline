@@ -1,0 +1,1406 @@
+//! War Thunder Skin Studio project model: multi-part TextureSlots, non-destructive layers
+//! (Factory Base, Paint, 3D/2D Decal Projection, Procedural Camo), 3D raycast painting with
+//! X=0 symmetry, multi-variant `.blk` management, and `.wtskin` / `UserSkins/` export.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{BufReader, BufWriter, Cursor, Read, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, anyhow};
+use glam::{Vec2, Vec3};
+use image::{ImageFormat, RgbaImage};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use texturecraft_geom::{Bvh, Mesh, Ray, primitives};
+use wt_blk::{
+    BlkDocument, BlkItem, MappingKind, SkinFolder, SkinVehicleKind, TextureMapping, TextureRole,
+    VehiclePart,
+};
+use wt_dagor_pbr::{blend_rnm_normals, pack_dagor_normal, unpack_dagor_normal};
+use wt_dds::{ExportOptions, RgbaTexture, read_texture, write_texture};
+use wt_model_bridge::VehiclePack;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+/// Live tank camo compositor preview parameters (matches War Thunder hangar sliders).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct TankCamoPreviewParams {
+    pub enabled: bool,
+    /// Camouflage scale (War Thunder hangar slider range ~0.5..=2.0).
+    pub scale: f32,
+    /// Camouflage rotation in degrees (-180..=180).
+    pub rotation_deg: f32,
+    /// Camouflage wear / condition (0.0 = factory fresh, 1.0 = heavily worn).
+    pub wear: f32,
+}
+
+impl Default for TankCamoPreviewParams {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            scale: 1.0,
+            rotation_deg: 0.0,
+            wear: 0.15,
+        }
+    }
+}
+
+/// Active PBR brush configuration.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct BrushSettings {
+    /// Brush radius in UV space (0.002..=0.25).
+    pub radius_uv: f32,
+    /// Edge hardness (0.0 = soft airbrush, 1.0 = crisp hard edge).
+    pub hardness: f32,
+    /// Stroke opacity (0.0..=1.0).
+    pub opacity: f32,
+    pub paint_color: bool,
+    pub color: [u8; 3],
+    pub paint_roughness: bool,
+    /// Roughness (`0` = glossy, `255` = matte).
+    pub roughness: u8,
+    pub paint_metallic: bool,
+    /// Metallic (`0` = painted dielectric, `255` = bare metal).
+    pub metallic: u8,
+    pub paint_camo_mask: bool,
+    /// Tank `_c` alpha (`0` = block tileable camo so custom paint shows, `255` = let camo bleed through).
+    pub camo_passthrough: u8,
+    /// Mirror strokes across the vehicle's longitudinal axis (`X = 0`) in 3D mode.
+    pub symmetry_x: bool,
+}
+
+impl Default for BrushSettings {
+    fn default() -> Self {
+        Self {
+            radius_uv: 0.02,
+            hardness: 0.75,
+            opacity: 1.0,
+            paint_color: true,
+            color: [220, 60, 50],
+            paint_roughness: false,
+            roughness: 180,
+            paint_metallic: false,
+            metallic: 0,
+            paint_camo_mask: true,
+            camo_passthrough: 0,
+            symmetry_x: true,
+        }
+    }
+}
+
+/// Built-in procedural camouflage presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CamoPreset {
+    Splinter,
+    GermanThreeTone,
+    AmbushDots,
+    WinterWhitewash,
+    DigitalUrban,
+}
+
+impl CamoPreset {
+    pub const ALL: [Self; 5] = [
+        Self::Splinter,
+        Self::GermanThreeTone,
+        Self::AmbushDots,
+        Self::WinterWhitewash,
+        Self::DigitalUrban,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Splinter => "Splinter Geometric",
+            Self::GermanThreeTone => "3-Tone Woodland",
+            Self::AmbushDots => "Ambush Hinterhalt",
+            Self::WinterWhitewash => "Winter Whitewash",
+            Self::DigitalUrban => "Digital Tactical",
+        }
+    }
+}
+
+/// A non-destructive layer inside a [`TextureSlot`].
+#[derive(Debug, Clone)]
+pub enum SkinLayerKind {
+    /// Freehand raster PBR paint layer (RGBA color + optional roughness/metallic/camo-mask).
+    Paint {
+        /// RGBA8: RGB = sRGB paint color, A = paint opacity mask.
+        color_rgba: Vec<u8>,
+        /// Optional per-pixel roughness override (alpha channel of `roughness_ra` stores strength).
+        roughness_ra: Vec<u8>,
+        /// Optional per-pixel metallic override (alpha channel of `metallic_ma` stores strength).
+        metallic_ma: Vec<u8>,
+        /// Optional per-pixel tank camo passthrough override (value, strength).
+        camo_mask_ca: Vec<u8>,
+    },
+    /// Non-destructive projected image/decal sticker (itasha art, roundels, bort numbers, emblems).
+    Decal {
+        source_name: String,
+        image: RgbaTexture,
+        /// UV center of the decal (`0..=1`).
+        center_uv: [f32; 2],
+        /// Width & height in UV units.
+        scale_uv: [f32; 2],
+        /// Rotation in degrees.
+        rotation_deg: f32,
+        /// Automatically set tank `_c` alpha to `0` (block camo) wherever decal alpha > 0.
+        block_tank_camo: bool,
+        /// Optional glossiness/roughness override on sticker (e.g., glossy vinyl decal on matte paint).
+        override_roughness: Option<u8>,
+        override_metallic: Option<u8>,
+    },
+    /// Procedural camouflage fill layer.
+    ProceduralCamo {
+        preset: CamoPreset,
+        scale: f32,
+        seed: u32,
+        block_tank_camo: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct SkinLayer {
+    pub name: String,
+    pub visible: bool,
+    pub opacity: f32,
+    pub kind: SkinLayerKind,
+}
+
+impl SkinLayer {
+    pub fn new_paint(name: impl Into<String>, width: u32, height: u32) -> Self {
+        let px = (width as usize) * (height as usize);
+        Self {
+            name: name.into(),
+            visible: true,
+            opacity: 1.0,
+            kind: SkinLayerKind::Paint {
+                color_rgba: vec![0u8; px * 4],
+                roughness_ra: vec![0u8; px * 2],
+                metallic_ma: vec![0u8; px * 2],
+                camo_mask_ca: vec![0u8; px * 2],
+            },
+        }
+    }
+
+    pub fn new_decal(
+        name: impl Into<String>,
+        source_name: impl Into<String>,
+        image: RgbaTexture,
+        center_uv: [f32; 2],
+    ) -> Self {
+        let aspect = (image.width as f32 / image.height.max(1) as f32).clamp(0.1, 10.0);
+        let h = 0.25;
+        Self {
+            name: name.into(),
+            visible: true,
+            opacity: 1.0,
+            kind: SkinLayerKind::Decal {
+                source_name: source_name.into(),
+                image,
+                center_uv,
+                scale_uv: [h * aspect, h],
+                rotation_deg: 0.0,
+                block_tank_camo: true,
+                override_roughness: None,
+                override_metallic: None,
+            },
+        }
+    }
+
+    pub fn new_procedural_camo(preset: CamoPreset) -> Self {
+        Self {
+            name: format!("Camo: {}", preset.label()),
+            visible: true,
+            opacity: 1.0,
+            kind: SkinLayerKind::ProceduralCamo {
+                preset,
+                scale: 6.0,
+                seed: 42,
+                block_tank_camo: true,
+            },
+        }
+    }
+}
+
+/// One editable War Thunder texture slot (e.g., Airframe `_c`+`_n`, Tank Body `_c`, Turret `_c`,
+/// Gun `_c`, Jet Flame, Normal Detail, or Tank Camo Swatch).
+#[derive(Debug, Clone)]
+pub struct TextureSlot {
+    pub id: String,
+    pub label: String,
+    pub part: VehiclePart,
+    pub role: TextureRole,
+    pub width: u32,
+    pub height: u32,
+    /// Target `_c` (or standalone auxiliary) filename for export, e.g. `jas39c_c.dds`.
+    pub color_filename: Option<String>,
+    /// Target `_n` filename for export, e.g. `jas39c_n.dds`.
+    pub normal_filename: Option<String>,
+    /// Keep factory `_n` rivets & panel lines preserved under painted layers.
+    pub preserve_factory_normals: bool,
+
+    // Base (Factory or imported WT Live) buffers
+    pub base_albedo_rgba: Vec<u8>,
+    pub base_roughness: Vec<u8>,
+    pub base_metallic: Vec<u8>,
+    pub base_normal_gl_rgb: Vec<u8>,
+
+    // Non-destructive authoring stack
+    pub layers: Vec<SkinLayer>,
+    pub active_layer: Option<usize>,
+
+    // Flattened GPU-ready buffers
+    pub composited_albedo_rgba: Vec<u8>,
+    /// Packed GPU metallic-roughness RGBA8: R=0, G=roughness, B=metallic, A=255.
+    pub composited_mr_rgba: Vec<u8>,
+    /// OpenGL tangent normal RGBA8 (`+Y` up).
+    pub composited_normal_gl_rgba: Vec<u8>,
+    /// Monotonically incremented whenever composited buffers change (triggers GPU upload).
+    pub revision: u64,
+}
+
+impl TextureSlot {
+    pub fn from_base_textures(
+        id: String,
+        label: String,
+        part: VehiclePart,
+        role: TextureRole,
+        color: Option<&RgbaTexture>,
+        packed_normal: Option<&RgbaTexture>,
+        color_filename: Option<String>,
+        normal_filename: Option<String>,
+    ) -> Self {
+        let (width, height) = color
+            .map(|c| (c.width, c.height))
+            .or_else(|| packed_normal.map(|n| (n.width, n.height)))
+            .unwrap_or((1024, 1024));
+        let px = (width as usize) * (height as usize);
+
+        let base_albedo_rgba = match color {
+            Some(c) if c.width == width && c.height == height => c.data.clone(),
+            _ => {
+                let mut v = vec![0u8; px * 4];
+                for chunk in v.chunks_exact_mut(4) {
+                    chunk.copy_from_slice(&[110, 118, 108, 255]);
+                }
+                v
+            }
+        };
+
+        let (base_roughness, base_metallic, base_normal_gl_rgb) = match packed_normal {
+            Some(n) if n.width == width && n.height == height => {
+                let unpacked = unpack_dagor_normal(n);
+                (
+                    unpacked.roughness,
+                    unpacked.metallic,
+                    unpacked.normal_gl_rgb,
+                )
+            }
+            _ => {
+                let mut nrm = vec![0u8; px * 3];
+                for chunk in nrm.chunks_exact_mut(3) {
+                    chunk.copy_from_slice(&[128, 128, 255]);
+                }
+                (vec![190u8; px], vec![0u8; px], nrm)
+            }
+        };
+
+        let mut slot = Self {
+            id,
+            label,
+            part,
+            role,
+            width,
+            height,
+            color_filename,
+            normal_filename,
+            preserve_factory_normals: true,
+            base_albedo_rgba,
+            base_roughness,
+            base_metallic,
+            base_normal_gl_rgb,
+            layers: vec![SkinLayer::new_paint("Paint Layer 1", width, height)],
+            active_layer: Some(0),
+            composited_albedo_rgba: vec![0u8; px * 4],
+            composited_mr_rgba: vec![0u8; px * 4],
+            composited_normal_gl_rgba: vec![0u8; px * 4],
+            revision: 0,
+        };
+        slot.recomposite();
+        slot
+    }
+
+    /// Re-evaluate the entire non-destructive layer stack into GPU-ready buffers.
+    pub fn recomposite(&mut self) {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let px = w * h;
+
+        let mut albedo = self.base_albedo_rgba.clone();
+        let mut roughness = self.base_roughness.clone();
+        let mut metallic = self.base_metallic.clone();
+        let normal_gl = if self.preserve_factory_normals {
+            self.base_normal_gl_rgb.clone()
+        } else {
+            let mut flat = vec![0u8; px * 3];
+            for c in flat.chunks_exact_mut(3) {
+                c.copy_from_slice(&[128, 128, 255]);
+            }
+            flat
+        };
+
+        for layer in &self.layers {
+            if !layer.visible || layer.opacity <= 0.001 {
+                continue;
+            }
+            let op = layer.opacity.clamp(0.0, 1.0);
+            match &layer.kind {
+                SkinLayerKind::Paint {
+                    color_rgba,
+                    roughness_ra,
+                    metallic_ma,
+                    camo_mask_ca,
+                } => {
+                    albedo
+                        .par_chunks_exact_mut(4)
+                        .zip(roughness.par_iter_mut())
+                        .zip(metallic.par_iter_mut())
+                        .enumerate()
+                        .for_each(|(i, ((dst_c, dst_r), dst_m))| {
+                            let src = &color_rgba[i * 4..i * 4 + 4];
+                            let a = (f32::from(src[3]) / 255.0) * op;
+                            if a > 0.0 {
+                                for k in 0..3 {
+                                    let bg = f32::from(dst_c[k]);
+                                    let fg = f32::from(src[k]);
+                                    dst_c[k] = (bg + (fg - bg) * a).round() as u8;
+                                }
+                            }
+                            let ra = (f32::from(roughness_ra[i * 2 + 1]) / 255.0) * op;
+                            if ra > 0.0 {
+                                let bg = f32::from(*dst_r);
+                                let fg = f32::from(roughness_ra[i * 2]);
+                                *dst_r = (bg + (fg - bg) * ra).round() as u8;
+                            }
+                            let ma = (f32::from(metallic_ma[i * 2 + 1]) / 255.0) * op;
+                            if ma > 0.0 {
+                                let bg = f32::from(*dst_m);
+                                let fg = f32::from(metallic_ma[i * 2]);
+                                *dst_m = (bg + (fg - bg) * ma).round() as u8;
+                            }
+                            let ca = (f32::from(camo_mask_ca[i * 2 + 1]) / 255.0) * op;
+                            if ca > 0.0 {
+                                let bg = f32::from(dst_c[3]);
+                                let fg = f32::from(camo_mask_ca[i * 2]);
+                                dst_c[3] = (bg + (fg - bg) * ca).round() as u8;
+                            }
+                        });
+                }
+                SkinLayerKind::Decal {
+                    image,
+                    center_uv,
+                    scale_uv,
+                    rotation_deg,
+                    block_tank_camo,
+                    override_roughness,
+                    override_metallic,
+                    ..
+                } => {
+                    let sx = scale_uv[0].max(0.001);
+                    let sy = scale_uv[1].max(0.001);
+                    let rad = -rotation_deg.to_radians();
+                    let (sin_r, cos_r) = rad.sin_cos();
+                    let cx = center_uv[0];
+                    let cy = center_uv[1];
+                    let iw = image.width as f32;
+                    let ih = image.height as f32;
+
+                    // Compute conservative UV bounding box to keep 4K decal compositing super fast
+                    let bound = (sx.hypot(sy) * 0.52).min(1.0);
+                    let x0 = (((cx - bound).clamp(0.0, 1.0)) * w as f32).floor() as usize;
+                    let x1 = (((cx + bound).clamp(0.0, 1.0)) * w as f32).ceil() as usize;
+                    let y0 = (((cy - bound).clamp(0.0, 1.0)) * h as f32).floor() as usize;
+                    let y1 = (((cy + bound).clamp(0.0, 1.0)) * h as f32).ceil() as usize;
+
+                    for y in y0..y1.min(h) {
+                        let v = (y as f32 + 0.5) / h as f32;
+                        let dy = v - cy;
+                        for x in x0..x1.min(w) {
+                            let u = (x as f32 + 0.5) / w as f32;
+                            let dx = u - cx;
+                            let lx = (dx * cos_r - dy * sin_r) / sx + 0.5;
+                            let ly = (dx * sin_r + dy * cos_r) / sy + 0.5;
+                            if !(0.0..1.0).contains(&lx) || !(0.0..1.0).contains(&ly) {
+                                continue;
+                            }
+                            let sample = sample_bilinear_rgba(image, lx * iw - 0.5, ly * ih - 0.5);
+                            let a = (f32::from(sample[3]) / 255.0) * op;
+                            if a <= 0.001 {
+                                continue;
+                            }
+                            let idx = y * w + x;
+                            let dst = &mut albedo[idx * 4..idx * 4 + 4];
+                            for k in 0..3 {
+                                let bg = f32::from(dst[k]);
+                                let fg = f32::from(sample[k]);
+                                dst[k] = (bg + (fg - bg) * a).round() as u8;
+                            }
+                            if *block_tank_camo {
+                                // Tank _c alpha = 0 blocks tileable camo so custom decal stays crisp
+                                let bg = f32::from(dst[3]);
+                                dst[3] = (bg * (1.0 - a)).round() as u8;
+                            }
+                            if let Some(r) = *override_roughness {
+                                let bg = f32::from(roughness[idx]);
+                                roughness[idx] = (bg + (f32::from(r) - bg) * a).round() as u8;
+                            }
+                            if let Some(m) = *override_metallic {
+                                let bg = f32::from(metallic[idx]);
+                                metallic[idx] = (bg + (f32::from(m) - bg) * a).round() as u8;
+                            }
+                        }
+                    }
+                }
+                SkinLayerKind::ProceduralCamo {
+                    preset,
+                    scale,
+                    seed,
+                    block_tank_camo,
+                } => {
+                    let scale = (*scale).max(0.5);
+                    let seed = *seed;
+                    let preset = *preset;
+                    let block = *block_tank_camo;
+                    albedo
+                        .par_chunks_exact_mut(4)
+                        .enumerate()
+                        .for_each(|(i, dst)| {
+                            let x = (i % w) as f32 / w as f32;
+                            let y = (i / w) as f32 / h as f32;
+                            let rgb = eval_camo_preset(preset, x * scale, y * scale, seed);
+                            for k in 0..3 {
+                                let bg = f32::from(dst[k]);
+                                let fg = f32::from(rgb[k]);
+                                dst[k] = (bg + (fg - bg) * op).round() as u8;
+                            }
+                            if block {
+                                let bg = f32::from(dst[3]);
+                                dst[3] = (bg * (1.0 - op)).round() as u8;
+                            }
+                        });
+                }
+            }
+        }
+
+        // Write flattened GPU textures
+        self.composited_albedo_rgba = albedo;
+        self.composited_mr_rgba.resize(px * 4, 0);
+        self.composited_mr_rgba
+            .par_chunks_exact_mut(4)
+            .enumerate()
+            .for_each(|(i, dst)| {
+                dst[0] = 0;
+                dst[1] = roughness[i];
+                dst[2] = metallic[i];
+                dst[3] = 255;
+            });
+
+        self.composited_normal_gl_rgba.resize(px * 4, 0);
+        self.composited_normal_gl_rgba
+            .par_chunks_exact_mut(4)
+            .enumerate()
+            .for_each(|(i, dst)| {
+                let n = &normal_gl[i * 3..i * 3 + 3];
+                dst[0] = n[0];
+                dst[1] = n[1];
+                dst[2] = n[2];
+                dst[3] = 255;
+            });
+
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Paint a single circular PBR dab onto the active paint layer (creating one if needed).
+    pub fn paint_uv_dab(&mut self, uv: Vec2, brush: BrushSettings) -> bool {
+        let u = uv.x.rem_euclid(1.0);
+        let v = uv.y.rem_euclid(1.0);
+        let w = self.width as usize;
+        let h = self.height as usize;
+
+        // Ensure an active paint layer exists
+        let layer_idx = match self.active_layer {
+            Some(i)
+                if matches!(
+                    self.layers.get(i).map(|l| &l.kind),
+                    Some(SkinLayerKind::Paint { .. })
+                ) =>
+            {
+                i
+            }
+            _ => {
+                let name = format!("Paint Layer {}", self.layers.len() + 1);
+                self.layers
+                    .push(SkinLayer::new_paint(name, self.width, self.height));
+                let idx = self.layers.len() - 1;
+                self.active_layer = Some(idx);
+                idx
+            }
+        };
+
+        let SkinLayerKind::Paint {
+            color_rgba,
+            roughness_ra,
+            metallic_ma,
+            camo_mask_ca,
+        } = &mut self.layers[layer_idx].kind
+        else {
+            return false;
+        };
+
+        let rx = (brush.radius_uv * w as f32).max(1.0);
+        let ry = (brush.radius_uv * h as f32).max(1.0);
+        let cx = u * w as f32;
+        let cy = v * h as f32;
+        let x0 = ((cx - rx).floor().max(0.0)) as usize;
+        let x1 = ((cx + rx).ceil().min(w as f32)) as usize;
+        let y0 = ((cy - ry).floor().max(0.0)) as usize;
+        let y1 = ((cy + ry).ceil().min(h as f32)) as usize;
+
+        let hardness = brush.hardness.clamp(0.0, 0.999);
+        let mut changed = false;
+
+        for y in y0..y1 {
+            let dy = (y as f32 + 0.5 - cy) / ry;
+            for x in x0..x1 {
+                let dx = (x as f32 + 0.5 - cx) / rx;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist > 1.0 {
+                    continue;
+                }
+                let falloff = if dist <= hardness {
+                    1.0
+                } else {
+                    let t = ((dist - hardness) / (1.0 - hardness)).clamp(0.0, 1.0);
+                    1.0 - t * t * (3.0 - 2.0 * t)
+                };
+                let alpha = (falloff * brush.opacity).clamp(0.0, 1.0);
+                if alpha <= 0.001 {
+                    continue;
+                }
+                let idx = y * w + x;
+                if brush.paint_color {
+                    let dst = &mut color_rgba[idx * 4..idx * 4 + 4];
+                    let prev_a = f32::from(dst[3]) / 255.0;
+                    let out_a = alpha + prev_a * (1.0 - alpha);
+                    if out_a > 0.0 {
+                        for k in 0..3 {
+                            let c = (f32::from(brush.color[k]) * alpha
+                                + f32::from(dst[k]) * prev_a * (1.0 - alpha))
+                                / out_a;
+                            dst[k] = c.round().clamp(0.0, 255.0) as u8;
+                        }
+                        dst[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+                if brush.paint_roughness {
+                    let dst = &mut roughness_ra[idx * 2..idx * 2 + 2];
+                    dst[0] = brush.roughness;
+                    dst[1] = dst[1].max((alpha * 255.0).round() as u8);
+                }
+                if brush.paint_metallic {
+                    let dst = &mut metallic_ma[idx * 2..idx * 2 + 2];
+                    dst[0] = brush.metallic;
+                    dst[1] = dst[1].max((alpha * 255.0).round() as u8);
+                }
+                if brush.paint_camo_mask {
+                    let dst = &mut camo_mask_ca[idx * 2..idx * 2 + 2];
+                    dst[0] = brush.camo_passthrough;
+                    dst[1] = dst[1].max((alpha * 255.0).round() as u8);
+                }
+                changed = true;
+            }
+        }
+
+        if changed {
+            self.recomposite();
+        }
+        changed
+    }
+
+    /// Build a Dagor `_c` RGBA8 texture from the composited stack.
+    pub fn export_color_texture(&self) -> Result<RgbaTexture> {
+        Ok(RgbaTexture::new(
+            self.width,
+            self.height,
+            self.composited_albedo_rgba.clone(),
+        )?)
+    }
+
+    /// Build a Dagor `_n` RGBA8 texture from the composited stack (R=smoothness, G=DX normal Y, B=metallic, A=normal X).
+    pub fn export_dagor_normal_texture(&self) -> Result<RgbaTexture> {
+        let px = (self.width as usize) * (self.height as usize);
+        let mut roughness = Vec::with_capacity(px);
+        let mut metallic = Vec::with_capacity(px);
+        let mut normal_rgb = Vec::with_capacity(px * 3);
+        for c in self.composited_mr_rgba.chunks_exact(4) {
+            roughness.push(c[1]);
+            metallic.push(c[2]);
+        }
+        for c in self.composited_normal_gl_rgba.chunks_exact(4) {
+            normal_rgb.extend_from_slice(&[c[0], c[1], c[2]]);
+        }
+        let nrm = if self.preserve_factory_normals {
+            blend_rnm_normals(&self.base_normal_gl_rgb, &normal_rgb, 0.0)
+        } else {
+            normal_rgb
+        };
+        Ok(pack_dagor_normal(
+            self.width,
+            self.height,
+            &roughness,
+            &metallic,
+            &nrm,
+        )?)
+    }
+}
+
+/// One `.blk` variant target to write on export (supports multi-variant folders like JAS39A/C/Hungary/SA/Thailand).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VariantTarget {
+    pub variant_id: String,
+    pub skin_name: String,
+    pub mappings: Vec<TextureMapping>,
+}
+
+/// Complete War Thunder Skin Studio project.
+pub struct SkinProject {
+    pub title: String,
+    pub source_dir: Option<PathBuf>,
+    pub vehicle_kind: SkinVehicleKind,
+    pub vehicle_pack: Option<VehiclePack>,
+    pub mesh: Mesh,
+    pub bvh: Bvh,
+    /// Maps each `mesh.materials[i]` index to an index in `self.slots`.
+    pub material_to_slot: Vec<Option<usize>>,
+    pub slots: Vec<TextureSlot>,
+    pub active_slot: usize,
+    /// Optional index into `self.slots` for the tileable tank camo swatch (e.g. `ger_camo_bronzegruen`).
+    pub camo_swatch_slot: Option<usize>,
+    pub variants: Vec<VariantTarget>,
+    pub camo_preview: TankCamoPreviewParams,
+    /// Monotonically incremented whenever the 3D mesh changes (triggers GPU mesh buffer rebuild).
+    pub mesh_revision: u64,
+}
+
+impl SkinProject {
+    /// Create a starter preview project using `texturecraft_geom::primitives::material_ball()`.
+    pub fn empty_preview() -> Self {
+        let mut mesh = primitives::material_ball();
+        mesh.compute_tangents();
+        let bvh = Bvh::new(&mesh);
+        let slot = TextureSlot::from_base_textures(
+            "preview".into(),
+            "Preview Surface".into(),
+            VehiclePart::Airframe,
+            TextureRole::AlbedoColor,
+            None,
+            None,
+            Some("custom_c.dds".into()),
+            Some("custom_n.dds".into()),
+        );
+        let mat_count = mesh.materials.len().max(1);
+        Self {
+            title: "Untitled War Thunder Skin".into(),
+            source_dir: None,
+            vehicle_kind: SkinVehicleKind::Aircraft,
+            vehicle_pack: None,
+            mesh,
+            bvh,
+            material_to_slot: vec![Some(0); mat_count],
+            slots: vec![slot],
+            active_slot: 0,
+            camo_swatch_slot: None,
+            variants: Vec::new(),
+            camo_preview: TankCamoPreviewParams {
+                enabled: false,
+                ..Default::default()
+            },
+            mesh_revision: 1,
+        }
+    }
+
+    /// Open a War Thunder WT Live / `UserSkins` folder (works immediately even without a `.wtveh` 3D model!).
+    pub fn open_skin_folder(dir: &Path) -> Result<Self> {
+        let folder = SkinFolder::open(dir)?;
+        let title = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("War Thunder Skin")
+            .to_string();
+
+        // Collect unique slots from the primary variant (merging `_c` + `_n` pairs for the same part)
+        let primary = folder
+            .variants
+            .first()
+            .ok_or_else(|| anyhow!("No `.blk` files found in {}", dir.display()))?;
+
+        let mut part_groups: BTreeMap<
+            (String, bool),
+            (VehiclePart, TextureRole, Option<String>, Option<String>),
+        > = BTreeMap::new();
+        for m in &primary.mappings {
+            match m.role {
+                TextureRole::AlbedoColor => {
+                    let key = (format!("{:?}", m.part), false);
+                    let entry = part_groups
+                        .entry(key)
+                        .or_insert_with(|| (m.part.clone(), TextureRole::AlbedoColor, None, None));
+                    entry.2 = Some(m.to.clone());
+                }
+                TextureRole::PackedNormal => {
+                    let key = (format!("{:?}", m.part), false);
+                    let entry = part_groups
+                        .entry(key)
+                        .or_insert_with(|| (m.part.clone(), TextureRole::AlbedoColor, None, None));
+                    entry.3 = Some(m.to.clone());
+                }
+                other => {
+                    let key = (format!("{:?}:{}", other, m.to), true);
+                    part_groups.insert(key, (m.part.clone(), other, Some(m.to.clone()), None));
+                }
+            }
+        }
+
+        let mut slots = Vec::new();
+        let mut camo_swatch_slot = None;
+        for ((key, _), (part, role, c_file, n_file)) in part_groups {
+            let c_tex = c_file
+                .as_deref()
+                .map(|f| dir.join(f))
+                .filter(|p| p.exists())
+                .map(|p| read_texture(&p))
+                .transpose()?;
+            let n_tex = n_file
+                .as_deref()
+                .map(|f| dir.join(f))
+                .filter(|p| p.exists())
+                .map(|p| read_texture(&p))
+                .transpose()?;
+
+            let label = match (&part, role) {
+                (VehiclePart::Body, _) => "Tank Hull / Body".into(),
+                (VehiclePart::Turret, _) => "Tank Turret".into(),
+                (VehiclePart::Gun, _) => "Tank Gun / Mantlet".into(),
+                (VehiclePart::Airframe, _) => "Airframe (_c + _n)".into(),
+                (_, TextureRole::CamoSwatch) => "Tank Camo Swatch".into(),
+                (_, TextureRole::JetFlame) => "Afterburner Flame".into(),
+                (_, TextureRole::NormalDetail) => "Micro Normal Detail".into(),
+                _ => key.clone(),
+            };
+
+            if role == TextureRole::CamoSwatch {
+                camo_swatch_slot = Some(slots.len());
+            }
+
+            slots.push(TextureSlot::from_base_textures(
+                key,
+                label,
+                part,
+                role,
+                c_tex.as_ref(),
+                n_tex.as_ref(),
+                c_file,
+                n_file,
+            ));
+        }
+
+        if slots.is_empty() {
+            return Ok(Self::empty_preview());
+        }
+
+        // Default to the first primary painted surface (not the camo swatch)
+        let active_slot = slots
+            .iter()
+            .position(|s| s.role == TextureRole::AlbedoColor)
+            .unwrap_or(0);
+
+        let mut mesh = primitives::preview_orb();
+        mesh.compute_tangents();
+        let bvh = Bvh::new(&mesh);
+        let mat_count = mesh.materials.len().max(1);
+
+        let variants = folder
+            .variants
+            .into_iter()
+            .map(|v| VariantTarget {
+                variant_id: v.variant_id,
+                skin_name: v.skin_name.unwrap_or_else(|| "user".into()),
+                mappings: v.mappings,
+            })
+            .collect();
+
+        let is_tank = folder.vehicle_kind == SkinVehicleKind::Tank;
+        Ok(Self {
+            title,
+            source_dir: Some(dir.to_path_buf()),
+            vehicle_kind: folder.vehicle_kind,
+            vehicle_pack: None,
+            mesh,
+            bvh,
+            material_to_slot: vec![Some(active_slot); mat_count],
+            slots,
+            active_slot,
+            camo_swatch_slot,
+            variants,
+            camo_preview: TankCamoPreviewParams {
+                enabled: is_tank,
+                ..Default::default()
+            },
+            mesh_revision: 1,
+        })
+    }
+
+    /// Attach a portable `.wtveh` 3D vehicle pack (extracted via `wt-skincraft-cli pack-vehicle`),
+    /// replacing the preview orb with the real multi-part War Thunder tank or aircraft mesh
+    /// and auto-binding `.blk` slots to the vehicle's materials!
+    pub fn attach_vehicle_pack(&mut self, wtveh_path: &Path) -> Result<()> {
+        let pack = VehiclePack::load(wtveh_path)?;
+        let tc_mesh = pack.to_texturecraft_mesh()?;
+        let bvh = Bvh::new(&tc_mesh);
+
+        // If project has no skin loaded yet, populate slots from the vehicle's stock textures
+        if self.source_dir.is_none() && self.variants.is_empty() {
+            self.slots.clear();
+            self.title = pack.manifest.model_name.clone();
+            self.vehicle_kind = pack.manifest.vehicle_kind;
+            self.camo_preview.enabled = self.vehicle_kind == SkinVehicleKind::Tank;
+
+            let mut mat_to_slot = vec![None; pack.manifest.materials.len()];
+            for mat in &pack.manifest.materials {
+                let raw_c = mat
+                    .raw_color_png
+                    .as_deref()
+                    .or(mat.color_png.as_deref())
+                    .and_then(|k| pack.textures.get(k));
+                let raw_n = mat
+                    .raw_normal_png
+                    .as_deref()
+                    .and_then(|k| pack.textures.get(k));
+                if raw_c.is_none() && raw_n.is_none() {
+                    continue;
+                }
+                let slot_idx = self.slots.len();
+                let c_name = mat.color_key.as_ref().map(|k| format!("{k}.dds"));
+                let n_name = mat.pbr_key.as_ref().map(|k| format!("{k}.dds"));
+                self.slots.push(TextureSlot::from_base_textures(
+                    format!("mat_{}", mat.index),
+                    format!("{} ({:?})", mat.name, mat.part),
+                    mat.part.clone(),
+                    TextureRole::AlbedoColor,
+                    raw_c,
+                    raw_n,
+                    c_name,
+                    n_name,
+                ));
+                mat_to_slot[mat.index] = Some(slot_idx);
+            }
+            self.material_to_slot = mat_to_slot;
+            self.active_slot = 0;
+        } else {
+            // Auto-bind existing skin slots to the vehicle's materials by part/name
+            let mut mat_to_slot = vec![None; pack.manifest.materials.len()];
+            for mat in &pack.manifest.materials {
+                let matched = self
+                    .slots
+                    .iter()
+                    .position(|s| s.role == TextureRole::AlbedoColor && s.part == mat.part)
+                    .or_else(|| {
+                        mat.color_key.as_deref().and_then(|ck| {
+                            let ck_l = ck.to_ascii_lowercase();
+                            self.slots.iter().position(|s| {
+                                s.color_filename.as_deref().is_some_and(|f| {
+                                    ck_l.contains(&f.to_ascii_lowercase().replace(".dds", ""))
+                                })
+                            })
+                        })
+                    })
+                    .or(Some(self.active_slot));
+                mat_to_slot[mat.index] = matched;
+            }
+            self.material_to_slot = mat_to_slot;
+        }
+
+        self.mesh = tc_mesh;
+        self.bvh = bvh;
+        self.vehicle_pack = Some(pack);
+        self.mesh_revision = self.mesh_revision.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Raycast into the 3D mesh and return `(slot_index, world_pos, world_normal, uv)`.
+    pub fn pick_3d(&self, ray: Ray) -> Option<(usize, Vec3, Vec3, Vec2)> {
+        let hit = self.bvh.closest(ray.origin, ray.dir, f32::MAX)?;
+        let tri = self.mesh.tri(hit.tri as usize)?;
+        let w = 1.0 - hit.u - hit.v;
+        let pos = self.mesh.positions[tri[0]] * w
+            + self.mesh.positions[tri[1]] * hit.u
+            + self.mesh.positions[tri[2]] * hit.v;
+        let nrm = (self.mesh.normals[tri[0]] * w
+            + self.mesh.normals[tri[1]] * hit.u
+            + self.mesh.normals[tri[2]] * hit.v)
+            .normalize_or(Vec3::Y);
+        let uv = self.mesh.uvs[tri[0]] * w
+            + self.mesh.uvs[tri[1]] * hit.u
+            + self.mesh.uvs[tri[2]] * hit.v;
+        let mat_idx = self.mesh.material_of(hit.tri as usize).unwrap_or(0);
+        let slot_idx = self
+            .material_to_slot
+            .get(mat_idx)
+            .and_then(|&s| s)
+            .unwrap_or(self.active_slot);
+        Some((slot_idx, pos, nrm, uv))
+    }
+
+    /// Paint in 3D via raycast, optionally mirroring symmetrically across `X = 0` (wings/turrets).
+    pub fn paint_3d(&mut self, ray: Ray, brush: BrushSettings) -> bool {
+        let Some((slot_idx, pos, nrm, uv)) = self.pick_3d(ray) else {
+            return false;
+        };
+        let mut changed = false;
+        if let Some(slot) = self.slots.get_mut(slot_idx) {
+            changed |= slot.paint_uv_dab(uv, brush);
+        }
+        if brush.symmetry_x {
+            let mirror_pos = Vec3::new(-pos.x, pos.y, pos.z);
+            let mirror_nrm = Vec3::new(-nrm.x, nrm.y, nrm.z).normalize_or(Vec3::Y);
+            let mirror_ray = Ray {
+                origin: mirror_pos + mirror_nrm * 0.25,
+                dir: -mirror_nrm,
+            };
+            if let Some((m_slot, _, _, m_uv)) = self.pick_3d(mirror_ray) {
+                if let Some(slot) = self.slots.get_mut(m_slot) {
+                    changed |= slot.paint_uv_dab(m_uv, brush);
+                }
+            }
+        }
+        changed
+    }
+
+    /// Export all modified textures + multi-variant `.blk` files to a `UserSkins/<name>` directory.
+    pub fn export_to_userskins(
+        &self,
+        out_dir: &Path,
+        options: ExportOptions,
+    ) -> Result<Vec<PathBuf>> {
+        fs::create_dir_all(out_dir)?;
+        let mut written = Vec::new();
+        let ext = match options.format {
+            wt_dds::ExportFormat::DdsBc3 | wt_dds::ExportFormat::DdsBc7 => "dds",
+            wt_dds::ExportFormat::Tga32 => "tga",
+            wt_dds::ExportFormat::Png32 => "png",
+        };
+
+        let mut renamed_files: BTreeMap<String, String> = BTreeMap::new();
+        for slot in &self.slots {
+            if let Some(ref c_name) = slot.color_filename {
+                let target_name = swap_extension(c_name, ext);
+                let out_path = out_dir.join(&target_name);
+                let tex = slot.export_color_texture()?;
+                write_texture(&tex, &out_path, options)?;
+                renamed_files.insert(c_name.clone(), target_name);
+                written.push(out_path);
+            }
+            if let Some(ref n_name) = slot.normal_filename {
+                let target_name = swap_extension(n_name, ext);
+                let out_path = out_dir.join(&target_name);
+                let tex = slot.export_dagor_normal_texture()?;
+                write_texture(&tex, &out_path, options)?;
+                renamed_files.insert(n_name.clone(), target_name);
+                written.push(out_path);
+            }
+        }
+
+        // Write every configured variant `.blk` file
+        for v in &self.variants {
+            let mut items = vec![BlkItem::Param {
+                key: "name".into(),
+                type_tag: "t".into(),
+                value: v.skin_name.clone(),
+            }];
+            for m in &v.mappings {
+                let to_name = renamed_files
+                    .get(&m.to)
+                    .cloned()
+                    .unwrap_or_else(|| swap_extension(&m.to, ext));
+                let mut block_items = vec![
+                    BlkItem::Param {
+                        key: "from".into(),
+                        type_tag: "t".into(),
+                        value: m.from.clone(),
+                    },
+                    BlkItem::Param {
+                        key: "to".into(),
+                        type_tag: "t".into(),
+                        value: to_name,
+                    },
+                ];
+                if let Some(p) = &m.param {
+                    block_items.push(BlkItem::Param {
+                        key: "param".into(),
+                        type_tag: "t".into(),
+                        value: p.clone(),
+                    });
+                }
+                items.push(BlkItem::Block {
+                    name: match m.kind {
+                        MappingKind::ReplaceTex => "replace_tex".into(),
+                        MappingKind::SetTex => "set_tex".into(),
+                    },
+                    items: block_items,
+                });
+            }
+            let doc = BlkDocument { items };
+            let blk_path = out_dir.join(format!("{}.blk", v.variant_id));
+            doc.write_to_file(&blk_path)?;
+            written.push(blk_path);
+        }
+
+        Ok(written)
+    }
+
+    /// Save the project to a portable `.wtskin` ZIP archive.
+    pub fn save_wtskin(&self, path: &Path) -> Result<()> {
+        #[derive(Serialize)]
+        struct SavedProject<'a> {
+            schema_version: u32,
+            title: &'a str,
+            vehicle_kind: SkinVehicleKind,
+            camo_preview: TankCamoPreviewParams,
+            variants: &'a [VariantTarget],
+            slots: Vec<SavedSlot<'a>>,
+        }
+        #[derive(Serialize)]
+        struct SavedSlot<'a> {
+            id: &'a str,
+            label: &'a str,
+            part: &'a VehiclePart,
+            role: TextureRole,
+            width: u32,
+            height: u32,
+            color_filename: &'a Option<String>,
+            normal_filename: &'a Option<String>,
+            preserve_factory_normals: bool,
+        }
+
+        let file = File::create(path)?;
+        let mut zip = ZipWriter::new(BufWriter::new(file));
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+        let saved = SavedProject {
+            schema_version: 1,
+            title: &self.title,
+            vehicle_kind: self.vehicle_kind,
+            camo_preview: self.camo_preview,
+            variants: &self.variants,
+            slots: self
+                .slots
+                .iter()
+                .map(|s| SavedSlot {
+                    id: &s.id,
+                    label: &s.label,
+                    part: &s.part,
+                    role: s.role,
+                    width: s.width,
+                    height: s.height,
+                    color_filename: &s.color_filename,
+                    normal_filename: &s.normal_filename,
+                    preserve_factory_normals: s.preserve_factory_normals,
+                })
+                .collect(),
+        };
+
+        zip.start_file("project.json", opts)?;
+        serde_json::to_writer_pretty(&mut zip, &saved)?;
+
+        for (i, slot) in self.slots.iter().enumerate() {
+            let c_tex = slot.export_color_texture()?;
+            write_png_zip(&mut zip, &format!("slots/slot{i}_c.png"), &c_tex, opts)?;
+            let n_tex = slot.export_dagor_normal_texture()?;
+            write_png_zip(&mut zip, &format!("slots/slot{i}_n.png"), &n_tex, opts)?;
+        }
+
+        zip.finish()?;
+        Ok(())
+    }
+
+    /// Load a portable `.wtskin` ZIP archive.
+    pub fn load_wtskin(path: &Path) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct LoadedProject {
+            title: String,
+            vehicle_kind: SkinVehicleKind,
+            camo_preview: TankCamoPreviewParams,
+            variants: Vec<VariantTarget>,
+            slots: Vec<LoadedSlot>,
+        }
+        #[derive(Deserialize)]
+        struct LoadedSlot {
+            id: String,
+            label: String,
+            part: VehiclePart,
+            role: TextureRole,
+            color_filename: Option<String>,
+            normal_filename: Option<String>,
+            preserve_factory_normals: bool,
+        }
+
+        let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let mut archive = ZipArchive::new(BufReader::new(file))?;
+        let meta: LoadedProject = serde_json::from_reader(archive.by_name("project.json")?)?;
+
+        let mut slots = Vec::with_capacity(meta.slots.len());
+        let mut camo_swatch_slot = None;
+        for (i, s) in meta.slots.into_iter().enumerate() {
+            let c_tex = read_png_zip(&mut archive, &format!("slots/slot{i}_c.png"))?;
+            let n_tex = read_png_zip(&mut archive, &format!("slots/slot{i}_n.png"))?;
+            if s.role == TextureRole::CamoSwatch {
+                camo_swatch_slot = Some(slots.len());
+            }
+            let mut slot = TextureSlot::from_base_textures(
+                s.id,
+                s.label,
+                s.part,
+                s.role,
+                Some(&c_tex),
+                Some(&n_tex),
+                s.color_filename,
+                s.normal_filename,
+            );
+            slot.preserve_factory_normals = s.preserve_factory_normals;
+            slot.recomposite();
+            slots.push(slot);
+        }
+
+        let mut mesh = primitives::preview_orb();
+        mesh.compute_tangents();
+        let bvh = Bvh::new(&mesh);
+        let mat_count = mesh.materials.len().max(1);
+        let active_slot = slots
+            .iter()
+            .position(|s| s.role == TextureRole::AlbedoColor)
+            .unwrap_or(0);
+
+        Ok(Self {
+            title: meta.title,
+            source_dir: None,
+            vehicle_kind: meta.vehicle_kind,
+            vehicle_pack: None,
+            mesh,
+            bvh,
+            material_to_slot: vec![Some(active_slot); mat_count],
+            slots,
+            active_slot,
+            camo_swatch_slot,
+            variants: meta.variants,
+            camo_preview: meta.camo_preview,
+            mesh_revision: 1,
+        })
+    }
+}
+
+fn swap_extension(name: &str, new_ext: &str) -> String {
+    let p = Path::new(name);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+    format!("{stem}.{new_ext}")
+}
+
+fn write_png_zip<W: Write + std::io::Seek>(
+    zip: &mut ZipWriter<W>,
+    rel: &str,
+    tex: &RgbaTexture,
+    opts: SimpleFileOptions,
+) -> Result<()> {
+    let img = RgbaImage::from_raw(tex.width, tex.height, tex.data.clone())
+        .ok_or_else(|| anyhow!("invalid RGBA buffer for `{rel}`"))?;
+    let mut buf = Cursor::new(Vec::new());
+    img.write_to(&mut buf, ImageFormat::Png)?;
+    zip.start_file(rel, opts)?;
+    zip.write_all(&buf.into_inner())?;
+    Ok(())
+}
+
+fn read_png_zip<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+    rel: &str,
+) -> Result<RgbaTexture> {
+    let mut entry = archive.by_name(rel)?;
+    let mut bytes = Vec::new();
+    entry.read_to_end(&mut bytes)?;
+    let img = image::load_from_memory_with_format(&bytes, ImageFormat::Png)?.to_rgba8();
+    Ok(RgbaTexture::from_rgba_image(img))
+}
+
+fn sample_bilinear_rgba(img: &RgbaTexture, x: f32, y: f32) -> [u8; 4] {
+    let w = img.width as i32;
+    let h = img.height as i32;
+    let x0 = x.floor() as i32;
+    let y0 = y.floor() as i32;
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let get = |xi: i32, yi: i32| -> [f32; 4] {
+        let xc = xi.clamp(0, w - 1) as usize;
+        let yc = yi.clamp(0, h - 1) as usize;
+        let o = (yc * img.width as usize + xc) * 4;
+        [
+            f32::from(img.data[o]),
+            f32::from(img.data[o + 1]),
+            f32::from(img.data[o + 2]),
+            f32::from(img.data[o + 3]),
+        ]
+    };
+    let a = get(x0, y0);
+    let b = get(x0 + 1, y0);
+    let c = get(x0, y0 + 1);
+    let d = get(x0 + 1, y0 + 1);
+    std::array::from_fn(|k| {
+        let top = a[k] + (b[k] - a[k]) * fx;
+        let bot = c[k] + (d[k] - c[k]) * fx;
+        (top + (bot - top) * fy).round().clamp(0.0, 255.0) as u8
+    })
+}
+
+fn hash2(x: i32, y: i32, seed: u32) -> f32 {
+    let mut h = (x as u32)
+        .wrapping_mul(374_761_393)
+        .wrapping_add((y as u32).wrapping_mul(668_265_263))
+        .wrapping_add(seed.wrapping_mul(1_442_695_041));
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    ((h ^ (h >> 16)) & 0x00ff_ffff) as f32 / 16_777_215.0
+}
+
+fn value_noise(x: f32, y: f32, seed: u32) -> f32 {
+    let xi = x.floor() as i32;
+    let yi = y.floor() as i32;
+    let fx = x - xi as f32;
+    let fy = y - yi as f32;
+    let sx = fx * fx * (3.0 - 2.0 * fx);
+    let sy = fy * fy * (3.0 - 2.0 * fy);
+    let n00 = hash2(xi, yi, seed);
+    let n10 = hash2(xi + 1, yi, seed);
+    let n01 = hash2(xi, yi + 1, seed);
+    let n11 = hash2(xi + 1, yi + 1, seed);
+    let top = n00 + (n10 - n00) * sx;
+    let bot = n01 + (n11 - n01) * sx;
+    top + (bot - top) * sy
+}
+
+fn fbm(x: f32, y: f32, seed: u32) -> f32 {
+    0.55 * value_noise(x, y, seed)
+        + 0.30 * value_noise(x * 2.1, y * 2.1, seed ^ 0x9e37)
+        + 0.15 * value_noise(x * 4.3, y * 4.3, seed ^ 0x51a7)
+}
+
+fn eval_camo_preset(preset: CamoPreset, x: f32, y: f32, seed: u32) -> [u8; 3] {
+    match preset {
+        CamoPreset::Splinter => {
+            // Hard-edged angular Voronoi/diagonal bands
+            let u = x * 0.8 + y * 0.55;
+            let v = -x * 0.45 + y * 0.9;
+            let cell = hash2(u.floor() as i32, v.floor() as i32, seed);
+            if cell < 0.34 {
+                [66, 78, 68]
+            } else if cell < 0.68 {
+                [112, 122, 114]
+            } else {
+                [46, 52, 54]
+            }
+        }
+        CamoPreset::GermanThreeTone => {
+            let n1 = fbm(x, y, seed);
+            let n2 = fbm(x + 17.3, y - 9.1, seed ^ 0x1337);
+            if n1 > 0.58 {
+                [76, 86, 56] // Olivgrün
+            } else if n2 > 0.60 {
+                [108, 72, 52] // Rotbraun
+            } else {
+                [168, 152, 112] // Dunkelgelb
+            }
+        }
+        CamoPreset::AmbushDots => {
+            let base = eval_camo_preset(CamoPreset::GermanThreeTone, x, y, seed);
+            let dot = value_noise(x * 7.5, y * 7.5, seed ^ 0xabcd);
+            if dot > 0.86 {
+                [188, 174, 130]
+            } else if dot < 0.12 {
+                [62, 70, 48]
+            } else {
+                base
+            }
+        }
+        CamoPreset::WinterWhitewash => {
+            let n = fbm(x * 1.4, y * 1.4, seed);
+            if n > 0.35 {
+                [218, 222, 224]
+            } else {
+                [84, 92, 82]
+            }
+        }
+        CamoPreset::DigitalUrban => {
+            let gx = (x * 8.0).floor() as i32;
+            let gy = (y * 8.0).floor() as i32;
+            let n =
+                hash2(gx, gy, seed) * 0.45 + fbm(gx as f32 * 0.25, gy as f32 * 0.25, seed) * 0.55;
+            if n < 0.35 {
+                [56, 62, 68]
+            } else if n < 0.65 {
+                [124, 130, 136]
+            } else {
+                [184, 190, 194]
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_project_paint_decal_camo_and_wtskin_roundtrip() {
+        let mut proj = SkinProject::empty_preview();
+        let initial_rev = proj.slots[0].revision;
+
+        // 1. Paint a brush dab in UV space
+        let brush = BrushSettings {
+            color: [255, 0, 0],
+            radius_uv: 0.05,
+            paint_camo_mask: true,
+            camo_passthrough: 0,
+            ..Default::default()
+        };
+        assert!(proj.slots[0].paint_uv_dab(Vec2::new(0.5, 0.5), brush));
+        assert!(proj.slots[0].revision > initial_rev);
+
+        // 2. Stamp a 4x4 decal with tank camo blocking
+        let decal_img = RgbaTexture::new(4, 4, vec![255; 4 * 4 * 4]).expect("decal");
+        proj.slots[0].layers.push(SkinLayer::new_decal(
+            "Emblem",
+            "emblem.png",
+            decal_img,
+            [0.25, 0.25],
+        ));
+        // 3. Add a procedural camo layer
+        proj.slots[0]
+            .layers
+            .push(SkinLayer::new_procedural_camo(CamoPreset::Splinter));
+        proj.slots[0].recomposite();
+
+        // 4. Save and reload `.wtskin`
+        let tmp = std::env::temp_dir().join("wt_project_test_roundtrip.wtskin");
+        proj.save_wtskin(&tmp).expect("save wtskin");
+        let reloaded = SkinProject::load_wtskin(&tmp).expect("load wtskin");
+        assert_eq!(reloaded.slots.len(), 1);
+        assert_eq!(reloaded.slots[0].width, proj.slots[0].width);
+        let _ = fs::remove_file(&tmp);
+    }
+}

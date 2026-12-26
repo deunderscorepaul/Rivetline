@@ -1,0 +1,16 @@
+[package]
+name = "wt-skincraft-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+wt-blk = { workspace = true }
+wt-dagor-pbr = { workspace = true }
+wt-dds = { workspace = true }
+wt-model-bridge = { workspace = true }

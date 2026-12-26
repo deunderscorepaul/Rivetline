@@ -1,0 +1,58 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    name: Package (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: macos-arm64
+            ext: ""
+          - os: windows-latest
+            target: windows-x86_64
+            ext: ".exe"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: cargo build --release -p wt-skincraft -p wt-skincraft-cli
+
+      - name: Package macOS archive
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p dist
+          cp target/release/wt-skincraft target/release/wt-skincraft-cli README.md LICENSE-MIT LICENSE-APACHE dist/
+          tar -czf wt-skincraft-${{ github.ref_name }}-${{ matrix.target }}.tar.gz -C dist .
+
+      - name: Package Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\wt-skincraft.exe, target\release\wt-skincraft-cli.exe, README.md, LICENSE-MIT, LICENSE-APACHE dist\
+          Compress-Archive -Path dist\* -DestinationPath wt-skincraft-${{ github.ref_name }}-${{ matrix.target }}.zip
+
+      - name: Upload Release Asset
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            wt-skincraft-*.tar.gz
+            wt-skincraft-*.zip

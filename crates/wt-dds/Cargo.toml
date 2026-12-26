@@ -1,0 +1,15 @@
+[package]
+name = "wt-dds"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ddsfile = { workspace = true }
+image = { workspace = true }
+image_dds = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }

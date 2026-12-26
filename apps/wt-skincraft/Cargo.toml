@@ -1,0 +1,23 @@
+[package]
+name = "wt-skincraft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+craft = { workspace = true, features = ["ui", "platform"] }
+eframe = { workspace = true }
+egui = { workspace = true }
+egui-wgpu = { workspace = true }
+glam = { workspace = true }
+image = { workspace = true }
+rfd = { workspace = true }
+texturecraft-geom = { workspace = true }
+wt-blk = { workspace = true }
+wt-dds = { workspace = true }
+wt-project = { workspace = true }
+wt-viewport = { workspace = true }

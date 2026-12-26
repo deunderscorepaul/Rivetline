@@ -1,0 +1,100 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/wt-blk",
+    "crates/wt-dds",
+    "crates/wt-dagor-pbr",
+    "crates/wt-model-bridge",
+    "crates/wt-project",
+    "crates/wt-viewport",
+    "apps/wt-skincraft-cli",
+    "apps/wt-skincraft",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Internal WT-SkinCraft crates
+wt-blk = { path = "crates/wt-blk" }
+wt-dds = { path = "crates/wt-dds" }
+wt-dagor-pbr = { path = "crates/wt-dagor-pbr" }
+wt-model-bridge = { path = "crates/wt-model-bridge" }
+wt-project = { path = "crates/wt-project" }
+wt-viewport = { path = "crates/wt-viewport" }
+
+# Upstream Craft App Suite crates (wrapped unmodified, no forks)
+texturecraft-core = { git = "https://github.com/storytold/texturecraft", rev = "b7ce09a0476635466e057dc75b9cc1540ddce437" }
+texturecraft-texel = { git = "https://github.com/storytold/texturecraft", rev = "b7ce09a0476635466e057dc75b9cc1540ddce437" }
+texturecraft-geom = { git = "https://github.com/storytold/texturecraft", rev = "b7ce09a0476635466e057dc75b9cc1540ddce437" }
+texturecraft-compose = { git = "https://github.com/storytold/texturecraft", rev = "b7ce09a0476635466e057dc75b9cc1540ddce437" }
+texturecraft-bake = { git = "https://github.com/storytold/texturecraft", rev = "b7ce09a0476635466e057dc75b9cc1540ddce437" }
+texturecraft-paint = { git = "https://github.com/storytold/texturecraft", rev = "b7ce09a0476635466e057dc75b9cc1540ddce437" }
+texturecraft-engine = { git = "https://github.com/storytold/texturecraft", rev = "b7ce09a0476635466e057dc75b9cc1540ddce437" }
+craft = { git = "https://github.com/storytold/craft-libs", rev = "d5f41a7f3e" }
+
+# Upstream Dagor Engine / War Thunder unpacker (wrapped unmodified, no forks)
+wt-unpack = { git = "https://github.com/patodois/wt-unpack", rev = "01d5b7603ae35e261a676d9b7b644c521dd303a0" }
+wt-formats = { version = "0.1.0", features = ["png"] }
+
+# Shared ecosystem dependencies (aligned with texturecraft where applicable)
+anyhow = "1"
+thiserror = "2"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+glam = { version = "0.30", features = ["serde", "bytemuck"] }
+bytemuck = { version = "1", features = ["derive"] }
+rayon = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga", "webp", "bmp"] }
+image_dds = { version = "0.7", features = ["ddsfile", "image", "encode"] }
+ddsfile = "0.5"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "wgpu", "accesskit", "persistence"] }
+egui = "0.37"
+egui-wgpu = "0.37"
+wgpu = "30"
+rfd = "0.17"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+# Framework patches required by storytold/texturecraft & storytold/craft-libs
+[patch.crates-io]
+krilla = { git = "https://github.com/storytold/craft-libs", rev = "d5f41a7f3e" }
+hayro = { git = "https://github.com/storytold/craft-libs", rev = "d5f41a7f3e" }
+hayro-interpret = { git = "https://github.com/storytold/craft-libs", rev = "d5f41a7f3e" }
+hayro-syntax = { git = "https://github.com/storytold/craft-libs", rev = "d5f41a7f3e" }
+hayro-jbig2 = { git = "https://github.com/storytold/craft-libs", rev = "d5f41a7f3e" }
+hayro-cmap = { git = "https://github.com/storytold/craft-libs", rev = "d5f41a7f3e" }
+hayro-postscript = { git = "https://github.com/storytold/craft-libs", rev = "d5f41a7f3e" }
+linesweeper = { git = "https://github.com/storytold/craft-libs", rev = "d5f41a7f3e" }
+vello_common = { git = "https://github.com/storytold/craft-libs", rev = "d5f41a7f3e" }
+vello_cpu = { git = "https://github.com/storytold/craft-libs", rev = "d5f41a7f3e" }
+skrifa = { git = "https://github.com/storytold/craft-libs", rev = "d5f41a7f3e" }
+kurbo = { git = "https://github.com/storytold/craft-libs", rev = "d5f41a7f3e" }
+ecolor = { git = "https://github.com/storytold/egui.git", rev = "327a96f97134fe6b677b902a02534d4583043c4c" }
+emath = { git = "https://github.com/storytold/egui.git", rev = "327a96f97134fe6b677b902a02534d4583043c4c" }
+epaint = { git = "https://github.com/storytold/egui.git", rev = "327a96f97134fe6b677b902a02534d4583043c4c" }
+epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "327a96f97134fe6b677b902a02534d4583043c4c" }
+egui = { git = "https://github.com/storytold/egui.git", rev = "327a96f97134fe6b677b902a02534d4583043c4c" }
+egui-winit = { git = "https://github.com/storytold/egui.git", rev = "327a96f97134fe6b677b902a02534d4583043c4c" }
+egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "327a96f97134fe6b677b902a02534d4583043c4c" }
+egui_glow = { git = "https://github.com/storytold/egui.git", rev = "327a96f97134fe6b677b902a02534d4583043c4c" }
+egui_extras = { git = "https://github.com/storytold/egui.git", rev = "327a96f97134fe6b677b902a02534d4583043c4c" }
+egui_kittest = { git = "https://github.com/storytold/egui.git", rev = "327a96f97134fe6b677b902a02534d4583043c4c" }
+egui_system_font_provider = { git = "https://github.com/storytold/egui.git", rev = "327a96f97134fe6b677b902a02534d4583043c4c" }
+eframe = { git = "https://github.com/storytold/egui.git", rev = "327a96f97134fe6b677b902a02534d4583043c4c" }
+egui_demo_lib = { git = "https://github.com/storytold/egui.git", rev = "327a96f97134fe6b677b902a02534d4583043c4c" }
+egui_inspection = { git = "https://github.com/storytold/egui.git", rev = "327a96f97134fe6b677b902a02534d4583043c4c" }
+winit = { git = "https://github.com/storytold/winit.git", rev = "60d49bec0ab21a0f085dd0f89587771d42fdeda4" }

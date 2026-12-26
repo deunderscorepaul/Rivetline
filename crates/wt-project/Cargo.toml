@@ -1,0 +1,22 @@
+[package]
+name = "wt-project"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+glam = { workspace = true }
+image = { workspace = true }
+rayon = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+texturecraft-geom = { workspace = true }
+wt-blk = { workspace = true }
+wt-dagor-pbr = { workspace = true }
+wt-dds = { workspace = true }
+wt-model-bridge = { workspace = true }
+zip = { workspace = true }

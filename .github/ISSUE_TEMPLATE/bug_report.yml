@@ -1,0 +1,54 @@
+name: Bug Report
+description: Report a bug in WT-SkinCraft GUI, CLI, DDS/BLK parsing, or 3D viewport
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for taking the time to report a bug! Please do **not** upload copyrighted War Thunder game files or paid skins.
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System & GPU
+      options:
+        - macOS (Apple Silicon / Metal)
+        - macOS (Intel / Metal)
+        - Windows 11/10 (DX12)
+        - Windows 11/10 (Vulkan)
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected Area
+      options:
+        - GUI / 3D Viewport (wt-skincraft / wt-viewport)
+        - CLI / .wtveh Vehicle Extraction (wt-skincraft-cli / wt-model-bridge)
+        - .blk Parser / Multi-Variant Export (wt-blk)
+        - DDS / TGA Texture Codec (wt-dds)
+        - Dagor PBR Channel Packing (wt-dagor-pbr)
+        - Painting / Decals / Layers (wt-project)
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Describe the bug
+      description: What happened vs. what you expected to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open skin folder / attach `.wtveh`...
+        2. Switch to Brush / Decal / View Mode...
+        3. Observe error or visual glitch...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Console output / screenshots
+      description: Paste any terminal errors or drag-and-drop screenshots here.

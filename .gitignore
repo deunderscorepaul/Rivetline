@@ -1,0 +1,7 @@
+/target/
+/samples/
+/graphify-out/
+*.wtveh
+*.wtskin
+.DS_Store
+Thumbs.db

@@ -1,0 +1,31 @@
+name: Feature Request
+description: Suggest a new War Thunder skinning tool, shader, or workflow improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Skinning Workflow / Problem
+      description: What War Thunder skinning task is difficult or missing right now?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: How should this work in the GUI or CLI?
+    validations:
+      required: true
+  - type: dropdown
+    id: vehicle_type
+    attributes:
+      label: Applies To
+      options:
+        - Both Aircraft & Tanks
+        - Aircraft Only
+        - Tanks Only
+        - Helicopters / Ships
+        - CLI / Packaging
+    validations:
+      required: true

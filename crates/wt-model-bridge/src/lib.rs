@@ -1,0 +1,778 @@
+//! Bridge between War Thunder's Dagor Engine vehicle files (`patodois/wt-unpack`),
+//! portable cross-machine `.wtveh` vehicle packs, `wt-blk` skin mappings, and
+//! `texturecraft-geom` 3D meshes.
+//!
+//! Workflow:
+//! - On a machine with War Thunder installed (e.g. Windows): call [`discover_vehicles`] and
+//!   [`pack_vehicle_from_wt`] (or the `wt-skincraft-cli pack-vehicle` command) to extract
+//!   any tank or aircraft into a self-contained `.wtveh` pack.
+//! - On any machine (including macOS without a WT install): call [`VehiclePack::load`] to
+//!   hydrate the full 3D mesh, material slot bindings, and stock factory `_c` / `_n` textures.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{BufReader, BufWriter, Cursor, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Context, Result, anyhow};
+use glam::{Vec2, Vec3};
+use image::{ImageFormat, RgbaImage};
+use serde::{Deserialize, Serialize};
+use texturecraft_geom::{Mesh as TcMesh, SubMesh as TcSubMesh};
+use wt_blk::{
+    SkinFolder, SkinVehicleKind, TextureMapping, TextureRole, VehiclePart, infer_vehicle_part,
+};
+use wt_dds::RgbaTexture;
+use wt_formats::grp::{GrpPack, class_id};
+use wt_unpack::texlib::TextureLibrary;
+use wt_unpack::vehicle::{self, Alpha};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+/// Entry discovered inside a local War Thunder installation's `.grp` archives.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredVehicle {
+    /// Dagor `DynModel` resource name (e.g., `saab_jas39c`, `germ_leopard_2a6`).
+    pub model_name: String,
+    /// Path to the `.grp` pack containing this model (and its `_skeleton`).
+    pub grp_path: PathBuf,
+    /// Broad category inferred from pack path / model naming conventions.
+    pub vehicle_kind: SkinVehicleKind,
+}
+
+/// Auto-detect common War Thunder installation directories on macOS and Windows.
+pub fn detect_war_thunder_dirs() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+
+    #[cfg(target_os = "windows")]
+    {
+        for drive in ["C", "D", "E", "F"] {
+            candidates.push(PathBuf::from(format!(
+                "{drive}:\\Program Files (x86)\\Steam\\steamapps\\common\\War Thunder"
+            )));
+            candidates.push(PathBuf::from(format!(
+                "{drive}:\\SteamLibrary\\steamapps\\common\\War Thunder"
+            )));
+            candidates.push(PathBuf::from(format!("{drive}:\\Games\\War Thunder")));
+            candidates.push(PathBuf::from(format!("{drive}:\\WarThunder")));
+        }
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            candidates.push(PathBuf::from(local_app_data).join("WarThunder"));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let h = PathBuf::from(home);
+            candidates.push(
+                h.join("Library/Application Support/Steam/steamapps/common/War Thunder/WarThunderLauncher.app/Contents/WarThunder.app/Contents/Resources/game"),
+            );
+            candidates
+                .push(h.join("Library/Application Support/Steam/steamapps/common/War Thunder"));
+        }
+        candidates.push(PathBuf::from(
+            "/Applications/WarThunderLauncher.app/Contents/WarThunder.app/Contents/Resources/game",
+        ));
+    }
+
+    candidates
+        .into_iter()
+        .filter(|p| p.join("content").is_dir() || p.join("res").is_dir())
+        .collect()
+}
+
+/// Scan a War Thunder installation directory for extractable vehicle `DynModel` assets inside `.grp` packs.
+///
+/// Only models that also have a matching `<name>_skeleton` resource in the same `.grp` pack are returned,
+/// and optional `filter` performs a case-insensitive substring match on the model name.
+pub fn discover_vehicles(game_dir: &Path, filter: Option<&str>) -> Result<Vec<DiscoveredVehicle>> {
+    let mut grp_files = Vec::new();
+    for sub in ["content", "res"] {
+        let root = game_dir.join(sub);
+        if root.is_dir() {
+            collect_grp_files(&root, &mut grp_files);
+        }
+    }
+    grp_files.sort();
+
+    let filter_lower = filter.map(str::to_ascii_lowercase);
+    let mut found = Vec::new();
+
+    for grp_path in grp_files {
+        // Focus on vehicle packs first when scanning huge WT installs: skip obvious scenery/fx packs
+        let fname = grp_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !looks_like_vehicle_pack(&fname) {
+            continue;
+        }
+        let Ok(mapped) = vehicle::map(&grp_path) else {
+            continue;
+        };
+        let Ok(pack) = GrpPack::parse(&mapped) else {
+            continue;
+        };
+        let pack_kind = infer_kind_from_pack_name(&fname);
+
+        for res in &pack.resources {
+            if res.class_id != class_id::DYN_MODEL {
+                continue;
+            }
+            if res.name.ends_with("_dmg") || res.name.contains("_cockpit") {
+                continue;
+            }
+            if let Some(ref f) = filter_lower {
+                if !res.name.to_ascii_lowercase().contains(f) {
+                    continue;
+                }
+            }
+            let skel_name = format!("{}_skeleton", res.name);
+            if pack.find(&skel_name, class_id::GEOM_NODE_TREE).is_none() {
+                continue;
+            }
+            found.push(DiscoveredVehicle {
+                model_name: res.name.clone(),
+                grp_path: grp_path.clone(),
+                vehicle_kind: pack_kind,
+            });
+        }
+    }
+
+    found.sort_by(|a, b| a.model_name.cmp(&b.model_name));
+    found.dedup_by(|a, b| a.model_name == b.model_name);
+    Ok(found)
+}
+
+fn collect_grp_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_grp_files(&p, out);
+        } else if p.extension().and_then(|s| s.to_str()) == Some("grp") {
+            out.push(p);
+        }
+    }
+}
+
+fn looks_like_vehicle_pack(filename_lower: &str) -> bool {
+    filename_lower.contains("aircraft")
+        || filename_lower.contains("tanks")
+        || filename_lower.contains("gm_")
+        || filename_lower.contains("units")
+        || filename_lower.contains("vehicles")
+        || filename_lower.contains("planes")
+        || filename_lower.contains("helicopters")
+}
+
+fn infer_kind_from_pack_name(filename_lower: &str) -> SkinVehicleKind {
+    if filename_lower.contains("tank") || filename_lower.contains("gm_") {
+        SkinVehicleKind::Tank
+    } else if filename_lower.contains("aircraft")
+        || filename_lower.contains("plane")
+        || filename_lower.contains("helicopter")
+    {
+        SkinVehicleKind::Aircraft
+    } else {
+        SkinVehicleKind::Unknown
+    }
+}
+
+/// Alpha mode serialized in a `.wtveh` manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum MaterialAlphaMode {
+    Opaque,
+    Mask(f32),
+    Blend,
+}
+
+impl From<Alpha> for MaterialAlphaMode {
+    fn from(a: Alpha) -> Self {
+        match a {
+            Alpha::Opaque => Self::Opaque,
+            Alpha::Mask(c) => Self::Mask(c),
+            Alpha::Blend => Self::Blend,
+        }
+    }
+}
+
+/// Material slot metadata saved inside a portable `.wtveh` pack.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VehicleMaterialSlot {
+    pub index: usize,
+    pub name: String,
+    pub part: VehiclePart,
+    /// Dagor color texture stem (matches `.blk` `from:t="<key>*"`).
+    pub color_key: Option<String>,
+    /// Dagor packed normal texture stem (matches `.blk` `from:t="<key>*"`).
+    pub pbr_key: Option<String>,
+    pub double_sided: bool,
+    pub alpha: MaterialAlphaMode,
+    /// Relative path inside the `.wtveh` archive for baked stock preview albedo PNG.
+    pub color_png: Option<String>,
+    /// Relative path inside the `.wtveh` archive for stock raw `_c` RGBA PNG (preserves tank camo mask alpha!).
+    pub raw_color_png: Option<String>,
+    /// Relative path inside the `.wtveh` archive for stock raw Dagor `_n` RGBA PNG (preserves factory rivets & panel lines!).
+    pub raw_normal_png: Option<String>,
+    /// Relative path inside the `.wtveh` archive for unpacked OpenGL normal PNG.
+    pub normal_gl_png: Option<String>,
+    /// Relative path inside the `.wtveh` archive for unpacked glTF metallic-roughness PNG.
+    pub metal_rough_png: Option<String>,
+}
+
+/// Skeleton node metadata in a `.wtveh` pack.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VehicleNode {
+    pub name: String,
+    pub parent: Option<usize>,
+    pub pivot: [f32; 3],
+}
+
+/// Contiguous sub-mesh slice inside `geometry.bin`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubMeshRecord {
+    pub name: String,
+    pub material: usize,
+    pub node: usize,
+    pub skinned: bool,
+    pub index_start: u32,
+    pub index_count: u32,
+}
+
+/// Top-level JSON manifest stored as `manifest.json` inside a `.wtveh` archive.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VehicleManifest {
+    pub schema_version: u32,
+    pub model_name: String,
+    pub vehicle_kind: SkinVehicleKind,
+    pub vertex_count: u32,
+    pub index_count: u32,
+    pub materials: Vec<VehicleMaterialSlot>,
+    pub nodes: Vec<VehicleNode>,
+    pub submeshes: Vec<SubMeshRecord>,
+}
+
+/// Loaded portable `.wtveh` vehicle pack ready for 3D rendering, baking, and painting.
+#[derive(Debug, Clone)]
+pub struct VehiclePack {
+    pub manifest: VehicleManifest,
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+    pub indices: Vec<u32>,
+    /// Decoded stock textures keyed by their archive path (e.g. `textures/mat0_raw_n.png`).
+    pub textures: BTreeMap<String, RgbaTexture>,
+}
+
+/// Binding between a `.wtveh` vehicle material slot and a WT Live `.blk` texture mapping.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SlotBinding {
+    pub material_index: usize,
+    pub material_name: String,
+    pub part: VehiclePart,
+    pub color_override: Option<TextureMapping>,
+    pub normal_override: Option<TextureMapping>,
+}
+
+/// Extract a vehicle directly from a local War Thunder install into a portable `.wtveh` pack.
+///
+/// This is designed to be run on a machine with War Thunder installed (e.g. Windows) and produces
+/// a single self-contained `.wtveh` file that can be opened on macOS or Windows with zero game files.
+pub fn pack_vehicle_from_wt(
+    game_dir: &Path,
+    grp_path: &Path,
+    model_name: &str,
+    lod: usize,
+    out_path: &Path,
+) -> Result<VehicleManifest> {
+    let tex_index = Arc::new(vehicle::texture_index(game_dir)?);
+    let lib = vehicle::Library::with_index(game_dir, Arc::clone(&tex_index))?;
+    let texlib = TextureLibrary::from_index(tex_index);
+
+    let veh = lib
+        .load(grp_path, model_name, lod)
+        .with_context(|| format!("loading `{model_name}` from {}", grp_path.display()))?;
+
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut normals: Vec<[f32; 3]> = Vec::new();
+    let mut uvs: Vec<[f32; 2]> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    let mut submeshes: Vec<SubMeshRecord> = Vec::new();
+
+    for mesh in &veh.meshes {
+        if mesh.indices.is_empty() || mesh.positions.is_empty() {
+            continue;
+        }
+        let base_vertex = positions.len() as u32;
+        let index_start = indices.len() as u32;
+
+        positions.extend_from_slice(&mesh.positions);
+        if mesh.normals.len() == mesh.positions.len() {
+            normals.extend_from_slice(&mesh.normals);
+        } else {
+            normals.extend(std::iter::repeat_n([0.0, 1.0, 0.0], mesh.positions.len()));
+        }
+        if mesh.uvs.len() == mesh.positions.len() {
+            uvs.extend_from_slice(&mesh.uvs);
+        } else {
+            uvs.extend(std::iter::repeat_n([0.0, 0.0], mesh.positions.len()));
+        }
+        for &idx in &mesh.indices {
+            indices.push(base_vertex + idx);
+        }
+
+        let node_name = veh
+            .nodes
+            .get(mesh.node)
+            .map(|n| n.name.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("part_{}", submeshes.len()));
+
+        submeshes.push(SubMeshRecord {
+            name: node_name,
+            material: mesh.material,
+            node: mesh.node,
+            skinned: mesh.skinned,
+            index_start,
+            index_count: mesh.indices.len() as u32,
+        });
+    }
+
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let file = File::create(out_path)
+        .with_context(|| format!("creating `.wtveh` archive at {}", out_path.display()))?;
+    let mut zip = ZipWriter::new(BufWriter::new(file));
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    let mut material_slots = Vec::with_capacity(veh.materials.len());
+    for (idx, mat) in veh.materials.iter().enumerate() {
+        let color_png = if let Some(img) = &mat.color {
+            let rel = format!("textures/mat{idx}_color.png");
+            write_png_to_zip(&mut zip, &rel, img.width, img.height, &img.rgba, opts)?;
+            Some(rel)
+        } else {
+            None
+        };
+
+        let normal_gl_png = if let Some(img) = &mat.normal {
+            let rel = format!("textures/mat{idx}_normal_gl.png");
+            write_png_to_zip(&mut zip, &rel, img.width, img.height, &img.rgba, opts)?;
+            Some(rel)
+        } else {
+            None
+        };
+
+        let metal_rough_png = if let Some(img) = &mat.metal_rough {
+            let rel = format!("textures/mat{idx}_metal_rough.png");
+            write_png_to_zip(&mut zip, &rel, img.width, img.height, &img.rgba, opts)?;
+            Some(rel)
+        } else {
+            None
+        };
+
+        // Also capture raw unbaked stock `_c` and raw Dagor `_n` from `.dxp.bin` when present
+        let raw_color_png = if let Some(key) = &mat.color_key {
+            let base_key = key.split('+').next().unwrap_or(key);
+            if let Ok(Some(raw)) = texlib.decode(base_key, u32::MAX) {
+                let rel = format!("textures/mat{idx}_raw_c.png");
+                write_png_to_zip(&mut zip, &rel, raw.width, raw.height, &raw.rgba, opts)?;
+                Some(rel)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let raw_normal_png = if let Some(key) = &mat.pbr_key {
+            if let Ok(Some(raw)) = texlib.decode(key, u32::MAX) {
+                let rel = format!("textures/mat{idx}_raw_n.png");
+                write_png_to_zip(&mut zip, &rel, raw.width, raw.height, &raw.rgba, opts)?;
+                Some(rel)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let hint = mat.color_key.as_deref().unwrap_or(mat.name.as_str());
+        let part = infer_vehicle_part(hint, TextureRole::AlbedoColor);
+
+        material_slots.push(VehicleMaterialSlot {
+            index: idx,
+            name: mat.name.clone(),
+            part,
+            color_key: mat.color_key.clone(),
+            pbr_key: mat.pbr_key.clone(),
+            double_sided: mat.double_sided,
+            alpha: mat.alpha.into(),
+            color_png,
+            raw_color_png,
+            raw_normal_png,
+            normal_gl_png,
+            metal_rough_png,
+        });
+    }
+
+    let nodes = veh
+        .nodes
+        .iter()
+        .map(|n| VehicleNode {
+            name: n.name.clone(),
+            parent: n.parent,
+            pivot: n.pivot,
+        })
+        .collect();
+
+    let vehicle_kind = if material_slots.iter().any(|m| {
+        matches!(
+            m.part,
+            VehiclePart::Body | VehiclePart::Turret | VehiclePart::Gun | VehiclePart::Tracks
+        )
+    }) {
+        SkinVehicleKind::Tank
+    } else {
+        let pack_fname = grp_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let inferred = infer_kind_from_pack_name(&pack_fname);
+        if inferred != SkinVehicleKind::Unknown {
+            inferred
+        } else {
+            SkinVehicleKind::Aircraft
+        }
+    };
+
+    let manifest = VehicleManifest {
+        schema_version: 1,
+        model_name: model_name.to_string(),
+        vehicle_kind,
+        vertex_count: positions.len() as u32,
+        index_count: indices.len() as u32,
+        materials: material_slots,
+        nodes,
+        submeshes,
+    };
+
+    // Write manifest.json
+    zip.start_file("manifest.json", opts)?;
+    serde_json::to_writer_pretty(&mut zip, &manifest)?;
+
+    // Write compact little-endian geometry.bin
+    zip.start_file("geometry.bin", opts)?;
+    write_geometry_bin(&mut zip, &positions, &normals, &uvs, &indices)?;
+
+    zip.finish()?;
+    Ok(manifest)
+}
+
+fn write_png_to_zip<W: Write + std::io::Seek>(
+    zip: &mut ZipWriter<W>,
+    rel_path: &str,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    opts: SimpleFileOptions,
+) -> Result<()> {
+    let img = RgbaImage::from_raw(width, height, rgba.to_vec())
+        .ok_or_else(|| anyhow!("invalid RGBA buffer for `{rel_path}` ({width}x{height})"))?;
+    let mut buf = Cursor::new(Vec::new());
+    img.write_to(&mut buf, ImageFormat::Png)?;
+    zip.start_file(rel_path, opts)?;
+    zip.write_all(&buf.into_inner())?;
+    Ok(())
+}
+
+fn write_geometry_bin<W: Write>(
+    w: &mut W,
+    positions: &[[f32; 3]],
+    normals: &[[f32; 3]],
+    uvs: &[[f32; 2]],
+    indices: &[u32],
+) -> Result<()> {
+    w.write_all(b"WTVG")?;
+    w.write_all(&1u32.to_le_bytes())?;
+    w.write_all(&(positions.len() as u32).to_le_bytes())?;
+    w.write_all(&(indices.len() as u32).to_le_bytes())?;
+    for p in positions {
+        for c in p {
+            w.write_all(&c.to_le_bytes())?;
+        }
+    }
+    for n in normals {
+        for c in n {
+            w.write_all(&c.to_le_bytes())?;
+        }
+    }
+    for uv in uvs {
+        for c in uv {
+            w.write_all(&c.to_le_bytes())?;
+        }
+    }
+    for &idx in indices {
+        w.write_all(&idx.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+fn read_geometry_bin<R: Read>(
+    r: &mut R,
+) -> Result<(Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<u32>)> {
+    let mut magic = [0u8; 4];
+    r.read_exact(&mut magic)?;
+    anyhow::ensure!(&magic == b"WTVG", "invalid geometry.bin magic");
+    let mut hdr = [0u8; 12];
+    r.read_exact(&mut hdr)?;
+    let _version = u32::from_le_bytes(hdr[0..4].try_into()?);
+    let v_count = u32::from_le_bytes(hdr[4..8].try_into()?) as usize;
+    let i_count = u32::from_le_bytes(hdr[8..12].try_into()?) as usize;
+
+    let read_f32s = |r: &mut R, count: usize| -> Result<Vec<f32>> {
+        let mut raw = vec![0u8; count * 4];
+        r.read_exact(&mut raw)?;
+        Ok(raw
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect())
+    };
+
+    let pos_flat = read_f32s(r, v_count * 3)?;
+    let nrm_flat = read_f32s(r, v_count * 3)?;
+    let uv_flat = read_f32s(r, v_count * 2)?;
+
+    let mut idx_raw = vec![0u8; i_count * 4];
+    r.read_exact(&mut idx_raw)?;
+    let indices: Vec<u32> = idx_raw
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+
+    let positions = pos_flat
+        .chunks_exact(3)
+        .map(|c| [c[0], c[1], c[2]])
+        .collect();
+    let normals = nrm_flat
+        .chunks_exact(3)
+        .map(|c| [c[0], c[1], c[2]])
+        .collect();
+    let uvs = uv_flat.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
+    Ok((positions, normals, uvs, indices))
+}
+
+impl VehiclePack {
+    /// Load a portable `.wtveh` pack from disk (works on macOS & Windows without a WT install).
+    pub fn load(path: &Path) -> Result<Self> {
+        let file = File::open(path)
+            .with_context(|| format!("opening `.wtveh` pack at {}", path.display()))?;
+        let mut archive = ZipArchive::new(BufReader::new(file))?;
+
+        let manifest: VehicleManifest = {
+            let f = archive.by_name("manifest.json")?;
+            serde_json::from_reader(f)?
+        };
+
+        let (positions, normals, uvs, indices) = {
+            let mut f = archive.by_name("geometry.bin")?;
+            read_geometry_bin(&mut f)?
+        };
+
+        let mut textures = BTreeMap::new();
+        for idx in 0..archive.len() {
+            let mut entry = archive.by_index(idx)?;
+            let name = entry.name()?.into_owned();
+            if name.starts_with("textures/") && name.ends_with(".png") {
+                let mut bytes = Vec::new();
+                entry.read_to_end(&mut bytes)?;
+                let img = image::load_from_memory_with_format(&bytes, ImageFormat::Png)?.to_rgba8();
+                textures.insert(name, RgbaTexture::from_rgba_image(img));
+            }
+        }
+
+        Ok(Self {
+            manifest,
+            positions,
+            normals,
+            uvs,
+            indices,
+            textures,
+        })
+    }
+
+    /// Convert this `.wtveh` pack into a validated `texturecraft_geom::Mesh` with MikkTSpace tangents.
+    pub fn to_texturecraft_mesh(&self) -> Result<TcMesh> {
+        let mut mesh = TcMesh {
+            positions: self
+                .positions
+                .iter()
+                .map(|&p| Vec3::from_array(p))
+                .collect(),
+            normals: self.normals.iter().map(|&n| Vec3::from_array(n)).collect(),
+            tangents: Vec::new(),
+            uvs: self.uvs.iter().map(|&uv| Vec2::from_array(uv)).collect(),
+            extra_uvs: Vec::new(),
+            colors: Vec::new(),
+            indices: self.indices.clone(),
+            submeshes: self
+                .manifest
+                .submeshes
+                .iter()
+                .map(|s| TcSubMesh {
+                    name: s.name.clone(),
+                    material: s.material,
+                    start: s.index_start,
+                    count: s.index_count,
+                })
+                .collect(),
+            materials: self
+                .manifest
+                .materials
+                .iter()
+                .map(|m| m.name.clone())
+                .collect(),
+            diagonals: Vec::new(),
+        };
+        mesh.compute_tangents();
+        mesh.validate().map_err(|e| {
+            anyhow!(
+                "invalid texturecraft mesh for `{}`: {e}",
+                self.manifest.model_name
+            )
+        })?;
+        Ok(mesh)
+    }
+
+    /// Match a War Thunder skin folder's `.blk` mappings to this vehicle's material slots.
+    pub fn bind_skin_folder(&self, skin: &SkinFolder) -> Vec<SlotBinding> {
+        let variant = skin
+            .variants
+            .iter()
+            .find(|v| v.variant_id.eq_ignore_ascii_case(&self.manifest.model_name))
+            .or_else(|| skin.variants.first());
+
+        let Some(variant) = variant else {
+            return Vec::new();
+        };
+
+        self.manifest
+            .materials
+            .iter()
+            .map(|mat| {
+                let color_stem = mat
+                    .color_key
+                    .as_deref()
+                    .map(|k| k.split('+').next().unwrap_or(k).to_ascii_lowercase());
+                let normal_stem = mat.pbr_key.as_deref().map(str::to_ascii_lowercase);
+
+                let color_override = color_stem.as_ref().and_then(|stem| {
+                    variant
+                        .mappings
+                        .iter()
+                        .find(|m| {
+                            m.role == TextureRole::AlbedoColor
+                                && stem.starts_with(&m.from_stem().to_ascii_lowercase())
+                        })
+                        .cloned()
+                });
+
+                let normal_override = normal_stem.as_ref().and_then(|stem| {
+                    variant
+                        .mappings
+                        .iter()
+                        .find(|m| {
+                            m.role == TextureRole::PackedNormal
+                                && stem.starts_with(&m.from_stem().to_ascii_lowercase())
+                        })
+                        .cloned()
+                });
+
+                SlotBinding {
+                    material_index: mat.index,
+                    material_name: mat.name.clone(),
+                    part: mat.part.clone(),
+                    color_override,
+                    normal_override,
+                }
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn geometry_bin_roundtrip_and_texturecraft_mesh_build() {
+        let positions = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let normals = vec![[0.0, 0.0, 1.0]; 3];
+        let uvs = vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+        let indices = vec![0u32, 1, 2];
+
+        let mut buf = Vec::new();
+        write_geometry_bin(&mut buf, &positions, &normals, &uvs, &indices).expect("write");
+        let (p2, n2, u2, i2) = read_geometry_bin(&mut Cursor::new(&buf)).expect("read");
+        assert_eq!(positions, p2);
+        assert_eq!(normals, n2);
+        assert_eq!(uvs, u2);
+        assert_eq!(indices, i2);
+
+        let pack = VehiclePack {
+            manifest: VehicleManifest {
+                schema_version: 1,
+                model_name: "test_tri".into(),
+                vehicle_kind: SkinVehicleKind::Aircraft,
+                vertex_count: 3,
+                index_count: 3,
+                materials: vec![VehicleMaterialSlot {
+                    index: 0,
+                    name: "airframe".into(),
+                    part: VehiclePart::Airframe,
+                    color_key: Some("test_c".into()),
+                    pbr_key: Some("test_n".into()),
+                    double_sided: false,
+                    alpha: MaterialAlphaMode::Opaque,
+                    color_png: None,
+                    raw_color_png: None,
+                    raw_normal_png: None,
+                    normal_gl_png: None,
+                    metal_rough_png: None,
+                }],
+                nodes: vec![VehicleNode {
+                    name: "root".into(),
+                    parent: None,
+                    pivot: [0.0; 3],
+                }],
+                submeshes: vec![SubMeshRecord {
+                    name: "fuselage".into(),
+                    material: 0,
+                    node: 0,
+                    skinned: false,
+                    index_start: 0,
+                    index_count: 3,
+                }],
+            },
+            positions,
+            normals,
+            uvs,
+            indices,
+            textures: BTreeMap::new(),
+        };
+
+        let tc_mesh = pack
+            .to_texturecraft_mesh()
+            .expect("convert to texturecraft-geom");
+        assert_eq!(tc_mesh.triangle_count(), 1);
+        assert_eq!(tc_mesh.tangents.len(), 3);
+    }
+}
