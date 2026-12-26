@@ -18,7 +18,8 @@ use texturecraft_geom::OrbitCamera;
 use wt_blk::{MappingKind, SkinVehicleKind, TextureMapping};
 use wt_dds::{ExportFormat, ExportOptions, RgbaTexture, read_texture};
 use wt_project::{
-    BrushSettings, CamoPreset, SkinLayer, SkinLayerKind, SkinProject, VariantTarget, WeatheringKind,
+    BrushSettings, CamoPreset, LayerBlendMode, ShapeKind, SkinLayer, SkinLayerKind, SkinProject,
+    VariantTarget, WeatheringKind,
 };
 use wt_viewport::{ViewMode, ViewportRenderer, ViewportSyncState};
 
@@ -26,8 +27,39 @@ use wt_viewport::{ViewMode, ViewportRenderer, ViewportSyncState};
 enum ActiveTool {
     Orbit,
     Brush,
+    Eraser,
+    PaintBucket,
+    ColorPicker,
+    Line,
+    Shape,
     DecalStamp,
 }
+
+impl ActiveTool {
+    fn uses_brush_stroke(self) -> bool {
+        matches!(self, Self::Brush | Self::Eraser | Self::Line | Self::Shape)
+    }
+}
+
+/// Paint.NET-style quick color swatches (tactical War Thunder + high-contrast marking palette).
+const QUICK_SWATCHES: [[u8; 3]; 16] = [
+    [22, 24, 28],    // Charcoal Black
+    [242, 244, 246], // Marking White
+    [122, 128, 134], // Neutral Steel
+    [220, 60, 50],   // Tactical Red
+    [242, 192, 52],  // Invasion Yellow
+    [232, 126, 36],  // Signal Orange
+    [68, 92, 62],    // Olive Drab
+    [94, 114, 72],   // Forest Green
+    [164, 148, 112], // Desert Sand
+    [110, 80, 56],   // Earth Brown
+    [92, 102, 108],  // Wehrmacht Grey
+    [104, 138, 166], // RLM Sky Blue
+    [36, 82, 148],   // Roundel Navy
+    [56, 189, 248],  // Cyan Accent
+    [168, 85, 247],  // Violet
+    [236, 72, 153],  // Magenta / Anime Pink
+];
 
 struct PendingDecal {
     name: String,
@@ -52,6 +84,22 @@ struct WtSkinCraftApp {
     show_2d_uv: bool,
     active_tool: ActiveTool,
     brush: BrushSettings,
+    /// Paint.NET-style Secondary color (right-click painting / `X` to swap with Primary).
+    secondary_color: [u8; 3],
+    /// Paint Bucket tolerance percentage (`0..=100%`).
+    fill_tolerance_pct: f32,
+    /// Shape tool geometry (`Rectangle` / `Ellipse`) and fill mode.
+    shape_kind: ShapeKind,
+    shape_filled: bool,
+    /// 2D UV canvas zoom (`1.0` = fit to pane) and pan offset in logical points.
+    uv_zoom: f32,
+    uv_pan: egui::Vec2,
+    /// Last UV point painted during a continuous drag stroke (prevents dotted gaps).
+    last_uv_drag: Option<(usize, Vec2)>,
+    /// Active rubber-band drag `(start_uv, current_uv, use_secondary)` for Line / Shape tools.
+    uv_shape_drag: Option<(Vec2, Vec2, bool)>,
+    /// Pending start point `(slot_idx, uv)` for 3D Line tool click-to-click drawing.
+    pending_3d_line_start: Option<(usize, Vec2)>,
     pending_decal: Option<PendingDecal>,
     /// Use true 3D frustum projection when clicking the 3D viewport with the Decal tool.
     decal_project_3d: bool,
@@ -144,6 +192,15 @@ impl WtSkinCraftApp {
             show_2d_uv: true,
             active_tool,
             brush: BrushSettings::default(),
+            secondary_color: [242, 244, 246],
+            fill_tolerance_pct: 25.0,
+            shape_kind: ShapeKind::Rectangle,
+            shape_filled: true,
+            uv_zoom: 1.0,
+            uv_pan: egui::Vec2::ZERO,
+            last_uv_drag: None,
+            uv_shape_drag: None,
+            pending_3d_line_start: None,
             pending_decal: None,
             decal_project_3d: true,
             decal_mirror_x: false,
@@ -382,6 +439,19 @@ impl WtSkinCraftApp {
             .map(|(_, _, _, h)| (h.id(), [slot.width, slot.height]))
     }
 
+    fn brush_for_secondary(&self, use_secondary: bool) -> BrushSettings {
+        let mut b = self.brush;
+        if use_secondary {
+            b.color = self.secondary_color;
+        }
+        b
+    }
+
+    fn reset_uv_view(&mut self) {
+        self.uv_zoom = 1.0;
+        self.uv_pan = egui::Vec2::ZERO;
+    }
+
     fn handle_hotkeys(&mut self, ctx: &egui::Context) {
         if ctx.egui_wants_keyboard_input() {
             return;
@@ -389,6 +459,9 @@ impl WtSkinCraftApp {
         let mut do_undo = false;
         let mut do_redo = false;
         let mut do_quick_export = false;
+        let mut do_dup_layer = false;
+        let mut do_merge_down = false;
+        let mut do_fit_all = false;
         ctx.input(|i| {
             let cmd = i.modifiers.command;
             if cmd && i.key_pressed(egui::Key::Z) {
@@ -401,6 +474,12 @@ impl WtSkinCraftApp {
                 do_redo = true;
             } else if cmd && i.key_pressed(egui::Key::E) {
                 do_quick_export = true;
+            } else if cmd && i.modifiers.shift && i.key_pressed(egui::Key::D) {
+                do_dup_layer = true;
+            } else if cmd && i.key_pressed(egui::Key::M) {
+                do_merge_down = true;
+            } else if cmd && i.key_pressed(egui::Key::Num0) {
+                do_fit_all = true;
             } else if !cmd {
                 if i.key_pressed(egui::Key::Num1) {
                     self.view_mode = ViewMode::FinalPbr;
@@ -418,10 +497,31 @@ impl WtSkinCraftApp {
                     self.view_mode = ViewMode::UvChecker;
                 } else if i.key_pressed(egui::Key::F) {
                     self.frame_camera();
+                    self.reset_uv_view();
+                } else if i.key_pressed(egui::Key::V) || i.key_pressed(egui::Key::H) {
+                    self.active_tool = ActiveTool::Orbit;
                 } else if i.key_pressed(egui::Key::B) {
                     self.active_tool = ActiveTool::Brush;
-                } else if i.key_pressed(egui::Key::V) {
-                    self.active_tool = ActiveTool::Orbit;
+                } else if i.key_pressed(egui::Key::E) {
+                    self.active_tool = ActiveTool::Eraser;
+                } else if i.key_pressed(egui::Key::G) {
+                    self.active_tool = ActiveTool::PaintBucket;
+                } else if i.key_pressed(egui::Key::K) {
+                    self.active_tool = ActiveTool::ColorPicker;
+                } else if i.key_pressed(egui::Key::O) {
+                    self.active_tool = ActiveTool::Line;
+                    self.pending_3d_line_start = None;
+                } else if i.key_pressed(egui::Key::S) {
+                    self.active_tool = ActiveTool::Shape;
+                } else if i.key_pressed(egui::Key::D) {
+                    self.active_tool = ActiveTool::DecalStamp;
+                } else if i.key_pressed(egui::Key::X) {
+                    std::mem::swap(&mut self.brush.color, &mut self.secondary_color);
+                    self.status_line = "Swapped Primary & Secondary colors".into();
+                } else if i.key_pressed(egui::Key::OpenBracket) {
+                    self.brush.radius_uv = (self.brush.radius_uv * 0.82).clamp(0.002, 0.18);
+                } else if i.key_pressed(egui::Key::CloseBracket) {
+                    self.brush.radius_uv = (self.brush.radius_uv * 1.22).clamp(0.002, 0.18);
                 }
             }
         });
@@ -433,6 +533,34 @@ impl WtSkinCraftApp {
         }
         if do_quick_export {
             self.quick_reexport();
+        }
+        if do_fit_all {
+            self.frame_camera();
+            self.reset_uv_view();
+        }
+        if do_dup_layer {
+            let slot_idx = self.project.active_slot;
+            if let Some(layer_idx) = self
+                .project
+                .slots
+                .get(slot_idx)
+                .and_then(|s| s.active_layer)
+                && self.project.duplicate_layer(slot_idx, layer_idx)
+            {
+                self.status_line = "Duplicated active layer".into();
+            }
+        }
+        if do_merge_down {
+            let slot_idx = self.project.active_slot;
+            if let Some(layer_idx) = self
+                .project
+                .slots
+                .get(slot_idx)
+                .and_then(|s| s.active_layer)
+                && self.project.merge_layer_down(slot_idx, layer_idx)
+            {
+                self.status_line = "Merged active layer down".into();
+            }
         }
     }
 
@@ -671,52 +799,65 @@ impl WtSkinCraftApp {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        // 1. Tools Card (put at top for immediate artist access)
+                        // 1. Paint.NET-Style Tools Card (4x2 quick tool palette)
                         theme::section_card(ui, "Tools", |ui| {
-                            let btn_w = ((ui.available_width() - 12.0) / 3.0).max(52.0);
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                for (tool, label, tip) in [
-                                    (ActiveTool::Orbit, "Orbit", "Orbit camera (V)"),
-                                    (ActiveTool::Brush, "Brush", "3D / 2D Paint Brush (B)"),
-                                    (ActiveTool::DecalStamp, "Decal", "2D / 3D Image Decal"),
-                                ] {
-                                    let selected = self.active_tool == tool;
-                                    let fill = if selected {
-                                        theme::colors::ACCENT_FILL
-                                    } else {
-                                        theme::colors::WIDGET_BG
-                                    };
-                                    let stroke = if selected {
-                                        egui::Stroke::new(1.0, theme::colors::ACCENT)
-                                    } else {
-                                        egui::Stroke::new(1.0, theme::colors::CARD_BORDER)
-                                    };
-                                    let txt = if selected {
-                                        theme::colors::ACCENT_TEXT
-                                    } else {
-                                        theme::colors::TEXT_SECONDARY
-                                    };
-                                    if ui
-                                        .add_sized(
-                                            [btn_w, 28.0],
-                                            egui::Button::new(
-                                                egui::RichText::new(label)
-                                                    .size(12.0)
-                                                    .strong()
-                                                    .color(txt),
-                                            )
-                                            .fill(fill)
-                                            .stroke(stroke)
-                                            .corner_radius(egui::CornerRadius::same(6)),
-                                        )
-                                        .on_hover_text(tip)
-                                        .clicked()
+                            let btn_w = ((ui.available_width() - 15.0) / 4.0).max(46.0);
+                            const TOOLS: [(ActiveTool, &str, &str); 8] = [
+                                (ActiveTool::Orbit, "Orbit", "Orbit / Hand Pan (V / H / Space)"),
+                                (ActiveTool::Brush, "Brush", "Paintbrush (B)  ·  [ / ] size"),
+                                (ActiveTool::Eraser, "Erase", "Eraser (E)  ·  [ / ] size"),
+                                (ActiveTool::PaintBucket, "Fill", "Paint Bucket Flood Fill (G)"),
+                                (ActiveTool::ColorPicker, "Pick", "Color Picker / Eyedropper (K)"),
+                                (ActiveTool::Line, "Line", "Straight Line / Stripe (O)"),
+                                (ActiveTool::Shape, "Shape", "Rectangle / Ellipse (S)"),
+                                (ActiveTool::DecalStamp, "Decal", "2D / 3D Image Decal (D)"),
+                            ];
+                            egui::Grid::new("paintnet_tool_grid")
+                                .num_columns(4)
+                                .spacing([5.0, 5.0])
+                                .show(ui, |ui| {
+                                    for (i, (tool, label, tip)) in TOOLS.iter().copied().enumerate()
                                     {
-                                        self.active_tool = tool;
+                                        let selected = self.active_tool == tool;
+                                        let fill = if selected {
+                                            theme::colors::ACCENT_FILL
+                                        } else {
+                                            theme::colors::WIDGET_BG
+                                        };
+                                        let stroke = if selected {
+                                            egui::Stroke::new(1.0, theme::colors::ACCENT)
+                                        } else {
+                                            egui::Stroke::new(1.0, theme::colors::CARD_BORDER)
+                                        };
+                                        let txt = if selected {
+                                            theme::colors::ACCENT_TEXT
+                                        } else {
+                                            theme::colors::TEXT_SECONDARY
+                                        };
+                                        if ui
+                                            .add_sized(
+                                                [btn_w, 26.0],
+                                                egui::Button::new(
+                                                    egui::RichText::new(label)
+                                                        .size(11.5)
+                                                        .strong()
+                                                        .color(txt),
+                                                )
+                                                .fill(fill)
+                                                .stroke(stroke)
+                                                .corner_radius(egui::CornerRadius::same(6)),
+                                            )
+                                            .on_hover_text(tip)
+                                            .clicked()
+                                        {
+                                            self.active_tool = tool;
+                                            self.pending_3d_line_start = None;
+                                        }
+                                        if i % 4 == 3 {
+                                            ui.end_row();
+                                        }
                                     }
-                                }
-                            });
+                                });
 
                             ui.add_space(6.0);
                             match self.active_tool {
@@ -726,33 +867,38 @@ impl WtSkinCraftApp {
                                         .spacing([10.0, 4.0])
                                         .show(ui, |ui| {
                                             for (key, desc) in [
-                                                ("Left Drag", "Orbit camera"),
-                                                ("Right Drag", "Pan camera"),
-                                                ("Scroll", "Zoom in / out"),
+                                                ("Left Drag", "Orbit 3D / Pan 2D"),
+                                                ("Right Drag", "Orbit 3D / Secondary"),
+                                                ("Scroll", "Zoom 3D & 2D UV"),
+                                                ("Hold Space", "Temp Orbit / Pan"),
+                                                ("X  ·  [ / ]", "Swap Color · Size"),
                                                 ("Keys 1–7", "Solo PBR channels"),
-                                                ("Key F", "Frame vehicle"),
                                             ] {
                                                 ui.label(
                                                     egui::RichText::new(key)
-                                                        .size(11.0)
+                                                        .size(10.5)
                                                         .monospace()
                                                         .color(theme::colors::ACCENT_TEXT),
                                                 );
                                                 ui.label(
                                                     egui::RichText::new(desc)
-                                                        .size(11.5)
+                                                        .size(11.0)
                                                         .color(theme::colors::TEXT_SECONDARY),
                                                 );
                                                 ui.end_row();
                                             }
                                         });
                                 }
-                                ActiveTool::Brush => {
+                                ActiveTool::Brush | ActiveTool::Eraser | ActiveTool::Line => {
                                     egui::Grid::new("brush_props_grid")
                                         .num_columns(2)
                                         .spacing([8.0, 5.0])
                                         .show(ui, |ui| {
-                                            ui.label("Radius");
+                                            ui.label(if self.active_tool == ActiveTool::Line {
+                                                "Width"
+                                            } else {
+                                                "Radius"
+                                            });
                                             ui.add(
                                                 egui::Slider::new(
                                                     &mut self.brush.radius_uv,
@@ -777,66 +923,124 @@ impl WtSkinCraftApp {
                                             ui.end_row();
                                         });
                                     ui.add_space(4.0);
+                                    if self.active_tool != ActiveTool::Line {
+                                        ui.checkbox(
+                                            &mut self.brush.symmetry_x,
+                                            "Mirror Symmetry (X = 0)",
+                                        );
+                                    } else {
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "2D: Drag to draw line · 3D: Click start then end.",
+                                            )
+                                            .size(10.5)
+                                            .color(theme::colors::TEXT_SECONDARY),
+                                        );
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "[ / ] size · Right-drag 2D = Secondary · Space = Pan",
+                                        )
+                                        .size(10.0)
+                                        .color(theme::colors::TEXT_MUTED),
+                                    );
+                                }
+                                ActiveTool::PaintBucket => {
+                                    egui::Grid::new("fill_props_grid")
+                                        .num_columns(2)
+                                        .spacing([8.0, 5.0])
+                                        .show(ui, |ui| {
+                                            ui.label("Tolerance");
+                                            ui.add(
+                                                egui::Slider::new(
+                                                    &mut self.fill_tolerance_pct,
+                                                    0.0..=100.0,
+                                                )
+                                                .suffix("%")
+                                                .max_decimals(0),
+                                            );
+                                            ui.end_row();
+                                            ui.label("Opacity");
+                                            ui.add(egui::Slider::new(
+                                                &mut self.brush.opacity,
+                                                0.05..=1.0,
+                                            ));
+                                            ui.end_row();
+                                        });
+                                    ui.add_space(4.0);
                                     ui.checkbox(
                                         &mut self.brush.symmetry_x,
                                         "Mirror Symmetry (X = 0)",
                                     );
-                                    ui.separator();
-
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Click 3D model or 2D UV to flood-fill matching area.",
+                                        )
+                                        .size(10.5)
+                                        .color(theme::colors::TEXT_SECONDARY),
+                                    );
+                                }
+                                ActiveTool::ColorPicker => {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Click any point on the 3D vehicle or 2D UV canvas to sample color.\nLeft-click → Primary  ·  Right-click → Secondary",
+                                        )
+                                        .size(11.0)
+                                        .color(theme::colors::TEXT_SECONDARY),
+                                    );
+                                }
+                                ActiveTool::Shape => {
                                     ui.horizontal(|ui| {
-                                        ui.checkbox(&mut self.brush.paint_color, "Albedo (_c)");
-                                        if self.brush.paint_color {
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    ui.color_edit_button_srgb(
-                                                        &mut self.brush.color,
-                                                    );
-                                                },
-                                            );
+                                        if theme::pill_toggle(
+                                            ui,
+                                            self.shape_kind == ShapeKind::Rectangle,
+                                            "Rectangle",
+                                        )
+                                        .clicked()
+                                        {
+                                            self.shape_kind = ShapeKind::Rectangle;
+                                        }
+                                        if theme::pill_toggle(
+                                            ui,
+                                            self.shape_kind == ShapeKind::Ellipse,
+                                            "Ellipse",
+                                        )
+                                        .clicked()
+                                        {
+                                            self.shape_kind = ShapeKind::Ellipse;
                                         }
                                     });
-
-                                    ui.checkbox(
-                                        &mut self.brush.paint_roughness,
-                                        "Roughness (_n R)",
+                                    ui.add_space(4.0);
+                                    ui.checkbox(&mut self.shape_filled, "Filled Shape");
+                                    egui::Grid::new("shape_props_grid")
+                                        .num_columns(2)
+                                        .spacing([8.0, 5.0])
+                                        .show(ui, |ui| {
+                                            if !self.shape_filled {
+                                                ui.label("Outline");
+                                                ui.add(
+                                                    egui::Slider::new(
+                                                        &mut self.brush.radius_uv,
+                                                        0.002..=0.12,
+                                                    )
+                                                    .max_decimals(3),
+                                                );
+                                                ui.end_row();
+                                            }
+                                            ui.label("Opacity");
+                                            ui.add(egui::Slider::new(
+                                                &mut self.brush.opacity,
+                                                0.05..=1.0,
+                                            ));
+                                            ui.end_row();
+                                        });
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Drag on 2D UV canvas (Right-drag = Secondary color).",
+                                        )
+                                        .size(10.5)
+                                        .color(theme::colors::TEXT_SECONDARY),
                                     );
-                                    if self.brush.paint_roughness {
-                                        ui.add(
-                                            egui::Slider::new(&mut self.brush.roughness, 0..=255)
-                                                .text("Value"),
-                                        );
-                                    }
-
-                                    ui.checkbox(
-                                        &mut self.brush.paint_metallic,
-                                        "Metallic (_n B)",
-                                    );
-                                    if self.brush.paint_metallic {
-                                        ui.add(
-                                            egui::Slider::new(&mut self.brush.metallic, 0..=255)
-                                                .text("Value"),
-                                        );
-                                    }
-
-                                    ui.checkbox(
-                                        &mut self.brush.paint_camo_mask,
-                                        "Tank Camo Mask (_c A)",
-                                    );
-                                    if self.brush.paint_camo_mask {
-                                        ui.add(
-                                            egui::Slider::new(
-                                                &mut self.brush.camo_passthrough,
-                                                0..=255,
-                                            )
-                                            .text("Passthrough"),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new("0 = block camo · 255 = let camo show")
-                                                .size(10.5)
-                                                .color(theme::colors::TEXT_MUTED),
-                                        );
-                                    }
                                 }
                                 ActiveTool::DecalStamp => {
                                     ui.checkbox(
@@ -930,6 +1134,119 @@ impl WtSkinCraftApp {
                                         );
                                     }
                                 }
+                            }
+                        });
+
+                        // 2. Paint.NET Colors & PBR Channels Card
+                        theme::section_card(ui, "Colors & PBR Channels", |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(
+                                    egui::RichText::new("Pri")
+                                        .size(11.0)
+                                        .color(theme::colors::TEXT_SECONDARY),
+                                );
+                                ui.color_edit_button_srgb(&mut self.brush.color);
+                                ui.label(
+                                    egui::RichText::new("Sec")
+                                        .size(11.0)
+                                        .color(theme::colors::TEXT_SECONDARY),
+                                );
+                                ui.color_edit_button_srgb(&mut self.secondary_color);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .small_button("B/W")
+                                            .on_hover_text("Reset Primary=Black, Secondary=White")
+                                            .clicked()
+                                        {
+                                            self.brush.color = [22, 24, 28];
+                                            self.secondary_color = [242, 244, 246];
+                                        }
+                                        if ui
+                                            .small_button("Swap")
+                                            .on_hover_text("Swap Primary & Secondary (X)")
+                                            .clicked()
+                                        {
+                                            std::mem::swap(
+                                                &mut self.brush.color,
+                                                &mut self.secondary_color,
+                                            );
+                                        }
+                                    },
+                                );
+                            });
+
+                            ui.add_space(5.0);
+                            // 8x2 Quick Swatch Grid (Left-click = Primary, Right-click = Secondary)
+                            let sw_size = ((ui.available_width() - 28.0) / 8.0).clamp(16.0, 26.0);
+                            egui::Grid::new("paintnet_swatches_grid")
+                                .num_columns(8)
+                                .spacing([4.0, 4.0])
+                                .show(ui, |ui| {
+                                    for (i, rgb) in QUICK_SWATCHES.iter().copied().enumerate() {
+                                        let col = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                                        let is_pri = self.brush.color == rgb;
+                                        let is_sec = self.secondary_color == rgb;
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            egui::vec2(sw_size, 18.0),
+                                            egui::Sense::click(),
+                                        );
+                                        let border = if is_pri {
+                                            egui::Stroke::new(2.0, egui::Color32::WHITE)
+                                        } else if is_sec {
+                                            egui::Stroke::new(1.5, theme::colors::ACCENT)
+                                        } else {
+                                            egui::Stroke::new(1.0, theme::colors::CARD_BORDER)
+                                        };
+                                        ui.painter().rect(
+                                            rect,
+                                            egui::CornerRadius::same(4),
+                                            col,
+                                            border,
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        if resp.clicked_by(egui::PointerButton::Primary) {
+                                            self.brush.color = rgb;
+                                        } else if resp.clicked_by(egui::PointerButton::Secondary) {
+                                            self.secondary_color = rgb;
+                                        }
+                                        resp.on_hover_text(format!(
+                                            "RGB({}, {}, {}) · L-click: Primary · R-click: Secondary",
+                                            rgb[0], rgb[1], rgb[2]
+                                        ));
+                                        if i % 8 == 7 {
+                                            ui.end_row();
+                                        }
+                                    }
+                                });
+
+                            ui.add_space(4.0);
+                            ui.separator();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(&mut self.brush.paint_color, "Albedo");
+                                ui.checkbox(&mut self.brush.paint_roughness, "Rough");
+                                ui.checkbox(&mut self.brush.paint_metallic, "Metal");
+                                ui.checkbox(&mut self.brush.paint_camo_mask, "Camo Mask");
+                            });
+                            if self.brush.paint_roughness {
+                                ui.add(
+                                    egui::Slider::new(&mut self.brush.roughness, 0..=255)
+                                        .text("Roughness"),
+                                );
+                            }
+                            if self.brush.paint_metallic {
+                                ui.add(
+                                    egui::Slider::new(&mut self.brush.metallic, 0..=255)
+                                        .text("Metallic"),
+                                );
+                            }
+                            if self.brush.paint_camo_mask {
+                                ui.add(
+                                    egui::Slider::new(&mut self.brush.camo_passthrough, 0..=255)
+                                        .text("Camo Pass"),
+                                );
                             }
                         });
 
@@ -1255,15 +1572,38 @@ impl WtSkinCraftApp {
                             }
                         });
 
-                        // 2. Layers Card
+                        // 2. Paint.NET-Style Layers Card
                         let active_slot = self.project.active_slot;
                         let mut remove_idx: Option<usize> = None;
                         let mut sync_layer_idx: Option<usize> = None;
+                        let mut layer_action: Option<(&'static str, usize)> = None;
 
                         theme::section_card(ui, "Layer Stack", |ui| {
                             if let Some(slot) = self.project.slots.get_mut(active_slot) {
+                                let cur_active = slot.active_layer;
+                                let layer_count = slot.layers.len();
+                                let can_up = cur_active.is_some_and(|i| i + 1 < layer_count);
+                                let can_dn = cur_active.is_some_and(|i| i > 0);
+                                let can_dup = cur_active.is_some();
+                                let can_merge = cur_active.is_some_and(|i| {
+                                    i > 0
+                                        && matches!(
+                                            slot.layers[i].kind,
+                                            SkinLayerKind::Paint { .. }
+                                        )
+                                        && matches!(
+                                            slot.layers[i - 1].kind,
+                                            SkinLayerKind::Paint { .. }
+                                        )
+                                });
+
                                 ui.horizontal(|ui| {
-                                    if ui.button("+ Paint Layer").clicked() {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    if ui
+                                        .small_button("+ New")
+                                        .on_hover_text("Add new Paint layer")
+                                        .clicked()
+                                    {
                                         let name = format!("Paint Layer {}", slot.layers.len() + 1);
                                         slot.layers.push(SkinLayer::new_paint(
                                             name,
@@ -1272,19 +1612,38 @@ impl WtSkinCraftApp {
                                         ));
                                         slot.active_layer = Some(slot.layers.len() - 1);
                                     }
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.label(
-                                                egui::RichText::new(format!(
-                                                    "{} layer(s)",
-                                                    slot.layers.len()
-                                                ))
-                                                .size(11.0)
-                                                .color(theme::colors::TEXT_MUTED),
-                                            );
-                                        },
-                                    );
+                                    if ui
+                                        .add_enabled(can_dup, egui::Button::new("Dup").small())
+                                        .on_hover_text("Duplicate layer (Cmd/Ctrl+Shift+D)")
+                                        .clicked()
+                                        && let Some(i) = cur_active
+                                    {
+                                        layer_action = Some(("dup", i));
+                                    }
+                                    if ui
+                                        .add_enabled(can_merge, egui::Button::new("Merge").small())
+                                        .on_hover_text("Merge Paint layer down (Cmd/Ctrl+M)")
+                                        .clicked()
+                                        && let Some(i) = cur_active
+                                    {
+                                        layer_action = Some(("merge", i));
+                                    }
+                                    if ui
+                                        .add_enabled(can_up, egui::Button::new("Up").small())
+                                        .on_hover_text("Move layer up")
+                                        .clicked()
+                                        && let Some(i) = cur_active
+                                    {
+                                        layer_action = Some(("up", i));
+                                    }
+                                    if ui
+                                        .add_enabled(can_dn, egui::Button::new("Dn").small())
+                                        .on_hover_text("Move layer down")
+                                        .clicked()
+                                        && let Some(i) = cur_active
+                                    {
+                                        layer_action = Some(("dn", i));
+                                    }
                                 });
                                 ui.add_space(4.0);
 
@@ -1403,6 +1762,26 @@ impl WtSkinCraftApp {
                                         .spacing([8.0, 4.0])
                                         .min_col_width(64.0)
                                         .show(ui, |ui| {
+                                            ui.label("Blend");
+                                            egui::ComboBox::from_id_salt("layer_blend_combo")
+                                                .width(128.0)
+                                                .selected_text(layer.blend_mode.label())
+                                                .show_ui(ui, |ui| {
+                                                    for mode in LayerBlendMode::ALL {
+                                                        if ui
+                                                            .selectable_value(
+                                                                &mut layer.blend_mode,
+                                                                mode,
+                                                                mode.label(),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            dirty = true;
+                                                            edited_active = true;
+                                                        }
+                                                    }
+                                                });
+                                            ui.end_row();
                                             ui.label("Opacity");
                                             if ui
                                                 .add(egui::Slider::new(
@@ -1622,6 +2001,23 @@ impl WtSkinCraftApp {
                         if let Some(layer_idx) = sync_layer_idx {
                             self.project.sync_linked_decal_group(active_slot, layer_idx);
                         }
+                        if let Some((act, idx)) = layer_action {
+                            match act {
+                                "up" => {
+                                    self.project.move_layer_up(active_slot, idx);
+                                }
+                                "dn" => {
+                                    self.project.move_layer_down(active_slot, idx);
+                                }
+                                "dup" => {
+                                    self.project.duplicate_layer(active_slot, idx);
+                                }
+                                "merge" => {
+                                    self.project.merge_layer_down(active_slot, idx);
+                                }
+                                _ => {}
+                            }
+                        }
                         if let Some(idx) = remove_idx {
                             self.project.remove_layer_at(active_slot, idx);
                         }
@@ -1752,22 +2148,24 @@ impl WtSkinCraftApp {
                     (total_rect, None)
                 };
 
+                let space_held = ctx.input(|i| i.key_down(egui::Key::Space));
+
                 // 1. 3D Hardware wgpu Viewport
                 let resp_3d = ui.allocate_rect(rect_3d, egui::Sense::click_and_drag());
                 let aspect = (rect_3d.width().max(1.0)) / (rect_3d.height().max(1.0));
                 let ppp = ctx.pixels_per_point();
 
-                // Handle 3D camera + 3D painting / decal placement
+                // Handle 3D camera + Paint.NET-style 3D tools
                 if resp_3d.hovered() {
                     let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
                     if scroll.abs() > 0.01 {
                         self.camera.zoom(scroll * 0.002);
                     }
                 }
-                if resp_3d.dragged_by(egui::PointerButton::Secondary)
-                    || (self.active_tool == ActiveTool::Orbit
-                        && resp_3d.dragged_by(egui::PointerButton::Primary))
-                {
+                let orbiting_3d = resp_3d.dragged_by(egui::PointerButton::Secondary)
+                    || ((self.active_tool == ActiveTool::Orbit || space_held)
+                        && resp_3d.dragged_by(egui::PointerButton::Primary));
+                if orbiting_3d {
                     let d = resp_3d.drag_delta();
                     self.camera.orbit(d.x * 0.007, d.y * 0.007);
                 }
@@ -1776,57 +2174,130 @@ impl WtSkinCraftApp {
                     self.camera.pan(d.x * 0.003, d.y * 0.003);
                 }
 
-                if let Some(pos) = resp_3d.interact_pointer_pos() {
+                if !space_held
+                    && let Some(pos) = resp_3d.interact_pointer_pos()
+                {
                     let ndc_x = ((pos.x - rect_3d.left()) / rect_3d.width()) * 2.0 - 1.0;
                     let ndc_y = 1.0 - ((pos.y - rect_3d.top()) / rect_3d.height()) * 2.0;
                     let ray = self.camera.ray(Vec2::new(ndc_x, ndc_y), aspect);
 
-                    if self.active_tool == ActiveTool::Brush
-                        && resp_3d.dragged_by(egui::PointerButton::Primary)
-                    {
-                        if resp_3d.drag_started_by(egui::PointerButton::Primary)
-                            && let Some((slot_idx, _, _, _)) = self.project.pick_3d(ray)
+                    match self.active_tool {
+                        ActiveTool::Brush if resp_3d.dragged_by(egui::PointerButton::Primary) => {
+                            if resp_3d.drag_started_by(egui::PointerButton::Primary)
+                                && let Some((slot_idx, _, _, _)) = self.project.pick_3d(ray)
+                            {
+                                self.project.push_undo_for_slot(slot_idx);
+                            }
+                            self.project.paint_3d(ray, self.brush);
+                        }
+                        ActiveTool::Eraser if resp_3d.dragged_by(egui::PointerButton::Primary) => {
+                            if resp_3d.drag_started_by(egui::PointerButton::Primary)
+                                && let Some((slot_idx, _, _, _)) = self.project.pick_3d(ray)
+                            {
+                                self.project.push_undo_for_slot(slot_idx);
+                            }
+                            self.project.erase_3d(ray, self.brush);
+                        }
+                        ActiveTool::PaintBucket
+                            if resp_3d.clicked_by(egui::PointerButton::Primary) =>
                         {
-                            self.project.push_undo_for_slot(slot_idx);
-                        }
-                        self.project.paint_3d(ray, self.brush);
-                    } else if self.active_tool == ActiveTool::DecalStamp
-                        && resp_3d.clicked_by(egui::PointerButton::Primary)
-                        && let Some(decal) = self.pending_decal.as_ref()
-                    {
-                        let name = decal.name.clone();
-                        let img = decal.image.clone();
-                        if self.decal_project_3d {
-                            if let Some(slots) = self.project.project_decal_3d(
-                                ray,
-                                &name,
-                                img,
-                                self.decal_mirror_x,
-                                self.decal_span_all_parts,
-                            ) {
+                            if self
+                                .project
+                                .flood_fill_3d(ray, self.brush, self.fill_tolerance_pct)
+                            {
                                 self.status_line = format!(
-                                    "Projected 3D decal `{name}` across {} vehicle part(s)!",
-                                    slots.len()
+                                    "Flood-filled 3D region (tolerance {:.0}%)",
+                                    self.fill_tolerance_pct
                                 );
-                            }
-                        } else if let Some((slot_idx, _, _, uv)) = self.project.pick_3d(ray) {
-                            self.project.push_undo_for_slot(slot_idx);
-                            if let Some(slot) = self.project.slots.get_mut(slot_idx) {
-                                let layer = SkinLayer::new_decal(
-                                    format!("Decal: {name}"),
-                                    name.clone(),
-                                    img,
-                                    [uv.x.rem_euclid(1.0), uv.y.rem_euclid(1.0)],
-                                );
-                                slot.layers.push(layer);
-                                slot.active_layer = Some(slot.layers.len() - 1);
-                                slot.recomposite();
-                                self.project.active_slot = slot_idx;
-                                self.status_line = format!("Stamped UV decal `{name}` in 3D!");
                             }
                         }
+                        ActiveTool::ColorPicker
+                            if resp_3d.clicked_by(egui::PointerButton::Primary)
+                                || resp_3d.clicked_by(egui::PointerButton::Secondary) =>
+                        {
+                            if let Some(rgb) = self.project.pick_color_3d(ray) {
+                                if resp_3d.clicked_by(egui::PointerButton::Secondary) {
+                                    self.secondary_color = rgb;
+                                    self.status_line = format!(
+                                        "Picked Secondary RGB({}, {}, {}) from 3D surface",
+                                        rgb[0], rgb[1], rgb[2]
+                                    );
+                                } else {
+                                    self.brush.color = rgb;
+                                    self.status_line = format!(
+                                        "Picked Primary RGB({}, {}, {}) from 3D surface",
+                                        rgb[0], rgb[1], rgb[2]
+                                    );
+                                }
+                            }
+                        }
+                        ActiveTool::Line if resp_3d.clicked_by(egui::PointerButton::Primary) => {
+                            if let Some((slot_idx, _, _, uv)) = self.project.pick_3d(ray) {
+                                let uv_wrap = Vec2::new(uv.x.rem_euclid(1.0), uv.y.rem_euclid(1.0));
+                                if let Some((start_slot, start_uv)) =
+                                    self.pending_3d_line_start.take()
+                                    && start_slot == slot_idx
+                                {
+                                    self.project.push_undo_for_slot(slot_idx);
+                                    if let Some(slot) = self.project.slots.get_mut(slot_idx) {
+                                        slot.paint_uv_line(start_uv, uv_wrap, self.brush, false);
+                                    }
+                                    self.status_line = "Drew straight 3D line".into();
+                                } else {
+                                    self.pending_3d_line_start = Some((slot_idx, uv_wrap));
+                                    self.status_line =
+                                        "Line start set — click end point on 3D model".into();
+                                }
+                            }
+                        }
+                        ActiveTool::DecalStamp
+                            if resp_3d.clicked_by(egui::PointerButton::Primary) =>
+                        {
+                            if let Some(decal) = self.pending_decal.as_ref() {
+                                let name = decal.name.clone();
+                                let img = decal.image.clone();
+                                if self.decal_project_3d {
+                                    if let Some(slots) = self.project.project_decal_3d(
+                                        ray,
+                                        &name,
+                                        img,
+                                        self.decal_mirror_x,
+                                        self.decal_span_all_parts,
+                                    ) {
+                                        self.status_line = format!(
+                                            "Projected 3D decal `{name}` across {} vehicle part(s)!",
+                                            slots.len()
+                                        );
+                                    }
+                                } else if let Some((slot_idx, _, _, uv)) =
+                                    self.project.pick_3d(ray)
+                                {
+                                    self.project.push_undo_for_slot(slot_idx);
+                                    if let Some(slot) = self.project.slots.get_mut(slot_idx) {
+                                        let layer = SkinLayer::new_decal(
+                                            format!("Decal: {name}"),
+                                            name.clone(),
+                                            img,
+                                            [uv.x.rem_euclid(1.0), uv.y.rem_euclid(1.0)],
+                                        );
+                                        slot.layers.push(layer);
+                                        slot.active_layer = Some(slot.layers.len() - 1);
+                                        slot.recomposite();
+                                        self.project.active_slot = slot_idx;
+                                        self.status_line =
+                                            format!("Stamped UV decal `{name}` in 3D!");
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
+
+                let show_sym = matches!(
+                    self.active_tool,
+                    ActiveTool::Brush | ActiveTool::Eraser | ActiveTool::PaintBucket
+                ) && self.brush.symmetry_x;
 
                 let cb = self.viewport_sync.build_callback(
                     &self.project,
@@ -1836,7 +2307,7 @@ impl WtSkinCraftApp {
                     self.view_mode,
                     self.light_yaw_rad,
                     self.exposure,
-                    self.active_tool == ActiveTool::Brush && self.brush.symmetry_x,
+                    show_sym,
                 );
                 ui.painter()
                     .add(egui_wgpu::Callback::new_paint_callback(rect_3d, cb));
@@ -1864,85 +2335,327 @@ impl WtSkinCraftApp {
                     ui.painter(),
                     egui::pos2(rect_3d.center().x, rect_3d.bottom() - 12.0),
                     egui::Align2::CENTER_BOTTOM,
-                    "Right-drag: Orbit  ·  Scroll: Zoom  ·  1–7: Channels",
+                    "Right-drag / Space: Orbit  ·  [ / ]: Size  ·  X: Swap Color",
                     None,
                 );
 
-                // 2. Synchronized 2D UV Canvas (preserves non-square 4096x2048 aspect ratios!)
+                // 2. Synchronized Paint.NET-Style 2D UV Canvas (Zoom, Pan, Smooth Brush, Fill, Picker, Line, Shapes)
                 if let Some(r2d) = rect_2d {
-                    ui.painter().rect_filled(r2d, 0.0, theme::colors::CANVAS_BG);
+                    let p2d = ui.painter().with_clip_rect(r2d);
+                    p2d.rect_filled(r2d, 0.0, theme::colors::CANVAS_BG);
+                    let pane_resp = ui.allocate_rect(r2d, egui::Sense::click_and_drag());
+
                     if let Some((tex_id, [tw, th])) = self.ensure_2d_uv_texture(&ctx) {
                         let tex_aspect = tw as f32 / th.max(1) as f32;
                         let pad = 20.0;
                         let avail_w = (r2d.width() - pad * 2.0).max(16.0);
                         let avail_h = (r2d.height() - pad * 2.0 - 36.0).max(16.0);
-                        let (dw, dh) = if avail_w / avail_h > tex_aspect {
+                        let (base_w, base_h) = if avail_w / avail_h > tex_aspect {
                             (avail_h * tex_aspect, avail_h)
                         } else {
                             (avail_w, avail_w / tex_aspect)
                         };
+
+                        // Paint.NET-style zoom around pointer via scroll wheel
+                        if pane_resp.hovered() {
+                            let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
+                            if scroll.abs() > 0.01 {
+                                let factor = (1.0 + scroll * 0.0025).clamp(0.75, 1.35);
+                                let old_zoom = self.uv_zoom;
+                                let new_zoom = (old_zoom * factor).clamp(0.25, 16.0);
+                                if let Some(ptr) = ctx.input(|i| i.pointer.hover_pos()) {
+                                    let base_center = r2d.center() + egui::vec2(0.0, 12.0);
+                                    let rel = ptr - (base_center + self.uv_pan);
+                                    self.uv_pan -= rel * (new_zoom / old_zoom - 1.0);
+                                }
+                                self.uv_zoom = new_zoom;
+                            }
+                        }
+
+                        // Pan 2D UV via Middle-drag, Space+Left-drag, or Orbit tool Left-drag
+                        let panning_2d = pane_resp.dragged_by(egui::PointerButton::Middle)
+                            || ((self.active_tool == ActiveTool::Orbit || space_held)
+                                && pane_resp.dragged_by(egui::PointerButton::Primary));
+                        if panning_2d {
+                            self.uv_pan += pane_resp.drag_delta();
+                        }
+
+                        let dw = base_w * self.uv_zoom;
+                        let dh = base_h * self.uv_zoom;
                         let img_rect = egui::Rect::from_center_size(
-                            r2d.center() + egui::vec2(0.0, 12.0),
+                            r2d.center() + egui::vec2(0.0, 12.0) + self.uv_pan,
                             egui::vec2(dw, dh),
                         );
-                        let uv_resp = ui.allocate_rect(img_rect, egui::Sense::click_and_drag());
-                        ui.painter().image(
+
+                        p2d.image(
                             tex_id,
                             img_rect,
                             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                             egui::Color32::WHITE,
                         );
-                        ui.painter().rect_stroke(
+                        p2d.rect_stroke(
                             img_rect,
                             egui::CornerRadius::same(4),
                             egui::Stroke::new(1.0, theme::colors::CARD_BORDER),
                             egui::StrokeKind::Outside,
                         );
 
-                        if let Some(pos) = uv_resp.interact_pointer_pos() {
-                            let u = ((pos.x - img_rect.left()) / img_rect.width()).clamp(0.0, 1.0);
-                            let v = ((pos.y - img_rect.top()) / img_rect.height()).clamp(0.0, 1.0);
-                            if self.active_tool == ActiveTool::Brush
-                                && uv_resp.dragged_by(egui::PointerButton::Primary)
-                            {
-                                let active = self.project.active_slot;
-                                if uv_resp.drag_started_by(egui::PointerButton::Primary) {
+                        let pos_to_uv = |pos: egui::Pos2| -> Vec2 {
+                            Vec2::new(
+                                ((pos.x - img_rect.left()) / img_rect.width()).clamp(0.0, 1.0),
+                                ((pos.y - img_rect.top()) / img_rect.height()).clamp(0.0, 1.0),
+                            )
+                        };
+                        let uv_to_pos = |uv: Vec2| -> egui::Pos2 {
+                            egui::pos2(
+                                img_rect.left() + uv.x * img_rect.width(),
+                                img_rect.top() + uv.y * img_rect.height(),
+                            )
+                        };
+
+                        if !panning_2d && !space_held {
+                            let pri_down = pane_resp.dragged_by(egui::PointerButton::Primary);
+                            let sec_down = pane_resp.dragged_by(egui::PointerButton::Secondary);
+                            let pri_start = pane_resp.drag_started_by(egui::PointerButton::Primary);
+                            let sec_start =
+                                pane_resp.drag_started_by(egui::PointerButton::Secondary);
+                            let pri_click = pane_resp.clicked_by(egui::PointerButton::Primary);
+                            let sec_click = pane_resp.clicked_by(egui::PointerButton::Secondary);
+                            let active = self.project.active_slot;
+
+                            if let Some(pos) = pane_resp.interact_pointer_pos() {
+                                let uv = pos_to_uv(pos);
+                                match self.active_tool {
+                                    ActiveTool::Brush | ActiveTool::Eraser
+                                        if pri_down || sec_down || pri_click || sec_click =>
+                                    {
+                                        let erase = self.active_tool == ActiveTool::Eraser;
+                                        let use_sec = sec_down || sec_click;
+                                        if pri_start || sec_start || pri_click || sec_click {
+                                            self.project.push_undo_for_slot(active);
+                                            self.last_uv_drag = None;
+                                        }
+                                        let b = self.brush_for_secondary(use_sec);
+                                        let prev = self
+                                            .last_uv_drag
+                                            .filter(|(s, _)| *s == active)
+                                            .map(|(_, p)| p)
+                                            .unwrap_or(uv);
+                                        if let Some(slot) = self.project.slots.get_mut(active) {
+                                            slot.paint_uv_line(prev, uv, b, erase);
+                                        }
+                                        self.last_uv_drag = Some((active, uv));
+                                    }
+                                    ActiveTool::PaintBucket if pri_click || sec_click => {
+                                        let b = self.brush_for_secondary(sec_click);
+                                        self.project.push_undo_for_slot(active);
+                                        if let Some(slot) = self.project.slots.get_mut(active)
+                                            && slot.flood_fill_uv(uv, b, self.fill_tolerance_pct)
+                                        {
+                                            self.status_line = format!(
+                                                "Flood-filled 2D UV region (tolerance {:.0}%)",
+                                                self.fill_tolerance_pct
+                                            );
+                                        }
+                                    }
+                                    ActiveTool::ColorPicker if pri_click || sec_click => {
+                                        if let Some(slot) = self.project.slots.get(active) {
+                                            let rgb = slot.sample_composited_rgb(uv);
+                                            if sec_click {
+                                                self.secondary_color = rgb;
+                                                self.status_line = format!(
+                                                    "Picked Secondary RGB({}, {}, {})",
+                                                    rgb[0], rgb[1], rgb[2]
+                                                );
+                                            } else {
+                                                self.brush.color = rgb;
+                                                self.status_line = format!(
+                                                    "Picked Primary RGB({}, {}, {})",
+                                                    rgb[0], rgb[1], rgb[2]
+                                                );
+                                            }
+                                        }
+                                    }
+                                    ActiveTool::Line | ActiveTool::Shape
+                                        if pri_down || sec_down =>
+                                    {
+                                        if pri_start || sec_start || self.uv_shape_drag.is_none() {
+                                            self.uv_shape_drag = Some((uv, uv, sec_down));
+                                        } else if let Some((start, _, use_sec)) =
+                                            self.uv_shape_drag
+                                        {
+                                            self.uv_shape_drag = Some((start, uv, use_sec));
+                                        }
+                                    }
+                                    ActiveTool::DecalStamp if pri_click => {
+                                        if let Some(decal) = self.pending_decal.as_ref() {
+                                            let dname = decal.name.clone();
+                                            let dimg = decal.image.clone();
+                                            self.project.push_undo_for_slot(active);
+                                            if let Some(slot) = self.project.slots.get_mut(active) {
+                                                slot.layers.push(SkinLayer::new_decal(
+                                                    format!("Decal: {dname}"),
+                                                    dname.clone(),
+                                                    dimg,
+                                                    [uv.x, uv.y],
+                                                ));
+                                                slot.active_layer = Some(slot.layers.len() - 1);
+                                                slot.recomposite();
+                                                self.status_line = format!(
+                                                    "Stamped decal `{dname}` on 2D UV ({:.2}, {:.2})",
+                                                    uv.x, uv.y
+                                                );
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+
+                            // Commit Line / Shape rubber-band on mouse release
+                            if pane_resp.drag_stopped() {
+                                self.last_uv_drag = None;
+                                if let Some((start_uv, end_uv, use_sec)) = self.uv_shape_drag.take()
+                                {
+                                    let b = self.brush_for_secondary(use_sec);
                                     self.project.push_undo_for_slot(active);
-                                }
-                                if let Some(slot) = self.project.slots.get_mut(active) {
-                                    slot.paint_uv_dab(Vec2::new(u, v), self.brush);
-                                }
-                            } else if self.active_tool == ActiveTool::DecalStamp
-                                && uv_resp.clicked_by(egui::PointerButton::Primary)
-                                && let Some(decal) = self.pending_decal.as_ref()
-                            {
-                                let active = self.project.active_slot;
-                                let dname = decal.name.clone();
-                                let dimg = decal.image.clone();
-                                self.project.push_undo_for_slot(active);
-                                if let Some(slot) = self.project.slots.get_mut(active) {
-                                    slot.layers.push(SkinLayer::new_decal(
-                                        format!("Decal: {dname}"),
-                                        dname.clone(),
-                                        dimg,
-                                        [u, v],
-                                    ));
-                                    slot.active_layer = Some(slot.layers.len() - 1);
-                                    slot.recomposite();
-                                    self.status_line = format!(
-                                        "Stamped decal `{dname}` on 2D UV ({u:.2}, {v:.2})"
-                                    );
+                                    if let Some(slot) = self.project.slots.get_mut(active) {
+                                        match self.active_tool {
+                                            ActiveTool::Line => {
+                                                slot.paint_uv_line(start_uv, end_uv, b, false);
+                                                self.status_line = "Drew straight 2D line".into();
+                                            }
+                                            ActiveTool::Shape => {
+                                                slot.draw_uv_shape(
+                                                    start_uv,
+                                                    end_uv,
+                                                    self.shape_kind,
+                                                    self.shape_filled,
+                                                    b,
+                                                );
+                                                self.status_line = format!(
+                                                    "Drew {} {}",
+                                                    if self.shape_filled {
+                                                        "filled"
+                                                    } else {
+                                                        "outlined"
+                                                    },
+                                                    self.shape_kind.label()
+                                                );
+                                            }
+                                            _ => {}
+                                        }
+                                    }
                                 }
                             }
                         }
 
+                        // Live rubber-band preview for Line & Shape tools
+                        if let Some((start_uv, end_uv, use_sec)) = self.uv_shape_drag {
+                            let rgb = if use_sec {
+                                self.secondary_color
+                            } else {
+                                self.brush.color
+                            };
+                            let preview_col = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                            let p0 = uv_to_pos(start_uv);
+                            let p1 = uv_to_pos(end_uv);
+                            match self.active_tool {
+                                ActiveTool::Line => {
+                                    let w_px = (self.brush.radius_uv * img_rect.width() * 2.0)
+                                        .max(1.5);
+                                    p2d.line_segment(
+                                        [p0, p1],
+                                        egui::Stroke::new(w_px, preview_col),
+                                    );
+                                }
+                                ActiveTool::Shape => {
+                                    let r = egui::Rect::from_two_pos(p0, p1);
+                                    let stroke = egui::Stroke::new(2.0, preview_col);
+                                    let fill = if self.shape_filled {
+                                        egui::Color32::from_rgba_unmultiplied(
+                                            rgb[0], rgb[1], rgb[2], 120,
+                                        )
+                                    } else {
+                                        egui::Color32::TRANSPARENT
+                                    };
+                                    match self.shape_kind {
+                                        ShapeKind::Rectangle => {
+                                            p2d.rect(
+                                                r,
+                                                0.0,
+                                                fill,
+                                                stroke,
+                                                egui::StrokeKind::Inside,
+                                            );
+                                        }
+                                        ShapeKind::Ellipse => {
+                                            p2d.add(egui::Shape::Ellipse(
+                                                egui::epaint::EllipseShape {
+                                                    center: r.center(),
+                                                    radius: r.size() * 0.5,
+                                                    fill,
+                                                    stroke,
+                                                    angle: 0.0,
+                                                },
+                                            ));
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+
+                        // Live Paint.NET brush/eraser cursor ring on 2D UV hover
+                        if self.active_tool.uses_brush_stroke()
+                            && !space_held
+                            && let Some(ptr) = pane_resp.hover_pos()
+                            && img_rect.contains(ptr)
+                        {
+                            let r_px = (self.brush.radius_uv * img_rect.width()).max(2.0);
+                            p2d.circle_stroke(
+                                ptr,
+                                r_px,
+                                egui::Stroke::new(
+                                    1.2,
+                                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 210),
+                                ),
+                            );
+                            p2d.circle_stroke(
+                                ptr,
+                                r_px + 1.0,
+                                egui::Stroke::new(
+                                    1.0,
+                                    egui::Color32::from_rgba_unmultiplied(15, 18, 24, 180),
+                                ),
+                            );
+                        }
+
+                        let zoom_pct = (self.uv_zoom * 100.0).round() as i32;
                         theme::draw_hud_pill(
                             ui.painter(),
                             r2d.left_top() + egui::vec2(12.0, 12.0),
                             egui::Align2::LEFT_TOP,
-                            &format!("2D UV Canvas  ·  {tw}×{th}"),
+                            &format!("2D UV Canvas  ·  {tw}×{th}  ·  {zoom_pct}%"),
                             Some(theme::colors::PURPLE),
                         );
+
+                        if (self.uv_zoom - 1.0).abs() > 0.02 || self.uv_pan.length() > 1.0 {
+                            let fit_rect = egui::Rect::from_min_size(
+                                egui::pos2(r2d.right() - 56.0, r2d.top() + 12.0),
+                                egui::vec2(44.0, 24.0),
+                            );
+                            let mut fit_ui = ui.new_child(
+                                egui::UiBuilder::new().max_rect(fit_rect),
+                            );
+                            if fit_ui
+                                .small_button("Fit")
+                                .on_hover_text("Reset 2D zoom & pan (Ctrl+0)")
+                                .clicked()
+                            {
+                                self.reset_uv_view();
+                            }
+                        }
                     }
                 }
             });

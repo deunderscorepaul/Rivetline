@@ -238,11 +238,84 @@ pub enum SkinLayerKind {
     },
 }
 
+/// Paint.NET-style layer blend modes for non-destructive compositing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LayerBlendMode {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+}
+
+impl LayerBlendMode {
+    pub const ALL: [Self; 6] = [
+        Self::Normal,
+        Self::Multiply,
+        Self::Screen,
+        Self::Overlay,
+        Self::Darken,
+        Self::Lighten,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "Normal",
+            Self::Multiply => "Multiply",
+            Self::Screen => "Screen",
+            Self::Overlay => "Overlay",
+            Self::Darken => "Darken",
+            Self::Lighten => "Lighten",
+        }
+    }
+}
+
+/// Geometric shape kinds for the Paint.NET-style Shape tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShapeKind {
+    Rectangle,
+    Ellipse,
+}
+
+impl ShapeKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rectangle => "Rectangle",
+            Self::Ellipse => "Ellipse",
+        }
+    }
+}
+
+#[inline]
+fn blend_channel(mode: LayerBlendMode, bg_u8: u8, fg_u8: u8, alpha: f32) -> u8 {
+    let b = f32::from(bg_u8) / 255.0;
+    let f = f32::from(fg_u8) / 255.0;
+    let blended = match mode {
+        LayerBlendMode::Normal => f,
+        LayerBlendMode::Multiply => b * f,
+        LayerBlendMode::Screen => 1.0 - (1.0 - b) * (1.0 - f),
+        LayerBlendMode::Overlay => {
+            if b < 0.5 {
+                2.0 * b * f
+            } else {
+                1.0 - 2.0 * (1.0 - b) * (1.0 - f)
+            }
+        }
+        LayerBlendMode::Darken => b.min(f),
+        LayerBlendMode::Lighten => b.max(f),
+    };
+    let out = b + (blended - b) * alpha;
+    (out * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
 #[derive(Debug, Clone)]
 pub struct SkinLayer {
     pub name: String,
     pub visible: bool,
     pub opacity: f32,
+    pub blend_mode: LayerBlendMode,
     pub kind: SkinLayerKind,
 }
 
@@ -253,6 +326,7 @@ impl SkinLayer {
             name: name.into(),
             visible: true,
             opacity: 1.0,
+            blend_mode: LayerBlendMode::Normal,
             kind: SkinLayerKind::Paint {
                 color_rgba: vec![0u8; px * 4],
                 roughness_ra: vec![0u8; px * 2],
@@ -274,6 +348,7 @@ impl SkinLayer {
             name: name.into(),
             visible: true,
             opacity: 1.0,
+            blend_mode: LayerBlendMode::Normal,
             kind: SkinLayerKind::Decal {
                 source_name: source_name.into(),
                 image,
@@ -307,6 +382,7 @@ impl SkinLayer {
             name: name.into(),
             visible: true,
             opacity: 1.0,
+            blend_mode: LayerBlendMode::Normal,
             kind: SkinLayerKind::ProjectedDecal3D {
                 group_id,
                 source_name: source_name.into(),
@@ -332,6 +408,7 @@ impl SkinLayer {
             name: format!("Camo: {}", preset.label()),
             visible: true,
             opacity: 1.0,
+            blend_mode: LayerBlendMode::Normal,
             kind: SkinLayerKind::ProceduralCamo {
                 preset,
                 scale: 6.0,
@@ -347,6 +424,7 @@ impl SkinLayer {
             name: format!("Weathering: {}", kind.label()),
             visible: true,
             opacity: 0.85,
+            blend_mode: LayerBlendMode::Normal,
             kind: SkinLayerKind::SmartWeathering {
                 kind,
                 intensity: 0.8,
@@ -494,6 +572,7 @@ impl TextureSlot {
                 continue;
             }
             let op = layer.opacity.clamp(0.0, 1.0);
+            let mode = layer.blend_mode;
             match &layer.kind {
                 SkinLayerKind::Paint {
                     color_rgba,
@@ -511,9 +590,7 @@ impl TextureSlot {
                             let a = (f32::from(src[3]) / 255.0) * op;
                             if a > 0.0 {
                                 for k in 0..3 {
-                                    let bg = f32::from(dst_c[k]);
-                                    let fg = f32::from(src[k]);
-                                    dst_c[k] = (bg + (fg - bg) * a).round() as u8;
+                                    dst_c[k] = blend_channel(mode, dst_c[k], src[k], a);
                                 }
                             }
                             let ra = (f32::from(roughness_ra[i * 2 + 1]) / 255.0) * op;
@@ -581,9 +658,7 @@ impl TextureSlot {
                             let idx = y * w + x;
                             let dst = &mut albedo[idx * 4..idx * 4 + 4];
                             for k in 0..3 {
-                                let bg = f32::from(dst[k]);
-                                let fg = f32::from(sample[k]);
-                                dst[k] = (bg + (fg - bg) * a).round() as u8;
+                                dst[k] = blend_channel(mode, dst[k], sample[k], a);
                             }
                             if *block_tank_camo {
                                 // Tank _c alpha = 0 blocks tileable camo so custom decal stays crisp
@@ -680,9 +755,7 @@ impl TextureSlot {
                                 return;
                             }
                             for k in 0..3 {
-                                let bg = f32::from(dst_c[k]);
-                                let fg = f32::from(sample[k]);
-                                dst_c[k] = (bg + (fg - bg) * a).round() as u8;
+                                dst_c[k] = blend_channel(mode, dst_c[k], sample[k], a);
                             }
                             if block {
                                 let bg = f32::from(dst_c[3]);
@@ -744,9 +817,7 @@ impl TextureSlot {
                                 eval_camo_preset(preset, u * scale, v * scale, seed)
                             };
                             for k in 0..3 {
-                                let bg = f32::from(dst[k]);
-                                let fg = f32::from(rgb[k]);
-                                dst[k] = (bg + (fg - bg) * op).round() as u8;
+                                dst[k] = blend_channel(mode, dst[k], rgb[k], op);
                             }
                             if block {
                                 let bg = f32::from(dst[3]);
@@ -816,9 +887,7 @@ impl TextureSlot {
                                 return;
                             }
                             for k in 0..3 {
-                                let bg = f32::from(dst_c[k]);
-                                let fg = f32::from(col[k]);
-                                dst_c[k] = (bg + (fg - bg) * a).round() as u8;
+                                dst_c[k] = blend_channel(mode, dst_c[k], col[k], a);
                             }
                             if block {
                                 let bg = f32::from(dst_c[3]);
@@ -875,15 +944,8 @@ impl TextureSlot {
         self.revision = self.revision.wrapping_add(1);
     }
 
-    /// Paint a single circular PBR dab onto the active paint layer (creating one if needed).
-    pub fn paint_uv_dab(&mut self, uv: Vec2, brush: BrushSettings) -> bool {
-        let u = uv.x.rem_euclid(1.0);
-        let v = uv.y.rem_euclid(1.0);
-        let w = self.width as usize;
-        let h = self.height as usize;
-
-        // Ensure an active paint layer exists
-        let layer_idx = match self.active_layer {
+    fn ensure_active_paint_layer(&mut self) -> usize {
+        match self.active_layer {
             Some(i)
                 if matches!(
                     self.layers.get(i).map(|l| &l.kind),
@@ -900,7 +962,20 @@ impl TextureSlot {
                 self.active_layer = Some(idx);
                 idx
             }
-        };
+        }
+    }
+
+    fn stamp_dab_internal(
+        &mut self,
+        layer_idx: usize,
+        uv: Vec2,
+        brush: BrushSettings,
+        erase: bool,
+    ) -> bool {
+        let u = uv.x.rem_euclid(1.0);
+        let v = uv.y.rem_euclid(1.0);
+        let w = self.width as usize;
+        let h = self.height as usize;
 
         let SkinLayerKind::Paint {
             color_rgba,
@@ -943,6 +1018,320 @@ impl TextureSlot {
                     continue;
                 }
                 let idx = y * w + x;
+                if erase {
+                    let keep = 1.0 - alpha;
+                    color_rgba[idx * 4 + 3] =
+                        (f32::from(color_rgba[idx * 4 + 3]) * keep).round() as u8;
+                    roughness_ra[idx * 2 + 1] =
+                        (f32::from(roughness_ra[idx * 2 + 1]) * keep).round() as u8;
+                    metallic_ma[idx * 2 + 1] =
+                        (f32::from(metallic_ma[idx * 2 + 1]) * keep).round() as u8;
+                    camo_mask_ca[idx * 2 + 1] =
+                        (f32::from(camo_mask_ca[idx * 2 + 1]) * keep).round() as u8;
+                } else {
+                    if brush.paint_color {
+                        let dst = &mut color_rgba[idx * 4..idx * 4 + 4];
+                        let prev_a = f32::from(dst[3]) / 255.0;
+                        let out_a = alpha + prev_a * (1.0 - alpha);
+                        if out_a > 0.0 {
+                            for k in 0..3 {
+                                let c = (f32::from(brush.color[k]) * alpha
+                                    + f32::from(dst[k]) * prev_a * (1.0 - alpha))
+                                    / out_a;
+                                dst[k] = c.round().clamp(0.0, 255.0) as u8;
+                            }
+                            dst[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                    if brush.paint_roughness {
+                        let dst = &mut roughness_ra[idx * 2..idx * 2 + 2];
+                        dst[0] = brush.roughness;
+                        dst[1] = dst[1].max((alpha * 255.0).round() as u8);
+                    }
+                    if brush.paint_metallic {
+                        let dst = &mut metallic_ma[idx * 2..idx * 2 + 2];
+                        dst[0] = brush.metallic;
+                        dst[1] = dst[1].max((alpha * 255.0).round() as u8);
+                    }
+                    if brush.paint_camo_mask {
+                        let dst = &mut camo_mask_ca[idx * 2..idx * 2 + 2];
+                        dst[0] = brush.camo_passthrough;
+                        dst[1] = dst[1].max((alpha * 255.0).round() as u8);
+                    }
+                }
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Paint a single circular PBR dab onto the active paint layer (creating one if needed).
+    pub fn paint_uv_dab(&mut self, uv: Vec2, brush: BrushSettings) -> bool {
+        let layer_idx = self.ensure_active_paint_layer();
+        let changed = self.stamp_dab_internal(layer_idx, uv, brush, false);
+        if changed {
+            self.recomposite();
+        }
+        changed
+    }
+
+    /// Erase paint from the active Paint layer back toward transparent (Paint.NET Eraser tool).
+    pub fn erase_uv_dab(&mut self, uv: Vec2, brush: BrushSettings) -> bool {
+        let Some(layer_idx) = self.active_layer.filter(|&i| {
+            matches!(
+                self.layers.get(i).map(|l| &l.kind),
+                Some(SkinLayerKind::Paint { .. })
+            )
+        }) else {
+            return false;
+        };
+        let changed = self.stamp_dab_internal(layer_idx, uv, brush, true);
+        if changed {
+            self.recomposite();
+        }
+        changed
+    }
+
+    /// Draw a smooth interpolated stroke or straight line between two UV points (Paint.NET Line & smooth Brush).
+    pub fn paint_uv_line(
+        &mut self,
+        from: Vec2,
+        to: Vec2,
+        brush: BrushSettings,
+        erase: bool,
+    ) -> bool {
+        let layer_idx = if erase {
+            let Some(i) = self.active_layer.filter(|&i| {
+                matches!(
+                    self.layers.get(i).map(|l| &l.kind),
+                    Some(SkinLayerKind::Paint { .. })
+                )
+            }) else {
+                return false;
+            };
+            i
+        } else {
+            self.ensure_active_paint_layer()
+        };
+
+        let dist = from.distance(to);
+        let step = (brush.radius_uv * 0.25).max(0.001);
+        let steps = ((dist / step).ceil() as usize).clamp(1, 512);
+        let mut changed = false;
+        for s in 0..=steps {
+            let t = s as f32 / steps as f32;
+            let uv = from.lerp(to, t);
+            changed |= self.stamp_dab_internal(layer_idx, uv, brush, erase);
+        }
+        if changed {
+            self.recomposite();
+        }
+        changed
+    }
+
+    /// Sample the composited RGB color at a UV coordinate (Paint.NET Color Picker / Eyedropper).
+    pub fn sample_composited_rgb(&self, uv: Vec2) -> [u8; 3] {
+        let w = self.width.max(1) as usize;
+        let h = self.height.max(1) as usize;
+        let x = ((uv.x.rem_euclid(1.0) * w as f32).floor() as usize).min(w - 1);
+        let y = ((uv.y.rem_euclid(1.0) * h as f32).floor() as usize).min(h - 1);
+        let o = (y * w + x) * 4;
+        if o + 3 <= self.composited_albedo_rgba.len() {
+            [
+                self.composited_albedo_rgba[o],
+                self.composited_albedo_rgba[o + 1],
+                self.composited_albedo_rgba[o + 2],
+            ]
+        } else {
+            [128, 128, 128]
+        }
+    }
+
+    /// Paint.NET-style Paint Bucket contiguous flood fill on the active Paint layer using tolerance (`0..=100%`).
+    pub fn flood_fill_uv(&mut self, uv: Vec2, brush: BrushSettings, tolerance_pct: f32) -> bool {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        if w == 0 || h == 0 {
+            return false;
+        }
+        let sx = ((uv.x.rem_euclid(1.0) * w as f32).floor() as usize).min(w - 1);
+        let sy = ((uv.y.rem_euclid(1.0) * h as f32).floor() as usize).min(h - 1);
+        let start_idx = sy * w + sx;
+        let src_comp = self.composited_albedo_rgba.clone();
+        if src_comp.len() < w * h * 4 {
+            return false;
+        }
+        let target = [
+            i32::from(src_comp[start_idx * 4]),
+            i32::from(src_comp[start_idx * 4 + 1]),
+            i32::from(src_comp[start_idx * 4 + 2]),
+        ];
+        // Euclidean RGB threshold scaled so 0% = exact match, 100% = full RGB cube diagonal (442)
+        let max_dist_sq = ((tolerance_pct.clamp(0.0, 100.0) / 100.0) * 442.0).powi(2);
+
+        let mut visited = vec![false; w * h];
+        let mut stack = Vec::with_capacity(4096);
+        visited[start_idx] = true;
+        stack.push((sx, sy));
+
+        let layer_idx = self.ensure_active_paint_layer();
+        let SkinLayerKind::Paint {
+            color_rgba,
+            roughness_ra,
+            metallic_ma,
+            camo_mask_ca,
+        } = &mut self.layers[layer_idx].kind
+        else {
+            return false;
+        };
+
+        let alpha = brush.opacity.clamp(0.01, 1.0);
+        let alpha_u8 = (alpha * 255.0).round() as u8;
+        let mut changed = false;
+
+        while let Some((x, y)) = stack.pop() {
+            let idx = y * w + x;
+            if brush.paint_color {
+                let dst = &mut color_rgba[idx * 4..idx * 4 + 4];
+                let prev_a = f32::from(dst[3]) / 255.0;
+                let out_a = alpha + prev_a * (1.0 - alpha);
+                if out_a > 0.0 {
+                    for k in 0..3 {
+                        let c = (f32::from(brush.color[k]) * alpha
+                            + f32::from(dst[k]) * prev_a * (1.0 - alpha))
+                            / out_a;
+                        dst[k] = c.round().clamp(0.0, 255.0) as u8;
+                    }
+                    dst[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            if brush.paint_roughness {
+                let dst = &mut roughness_ra[idx * 2..idx * 2 + 2];
+                dst[0] = brush.roughness;
+                dst[1] = dst[1].max(alpha_u8);
+            }
+            if brush.paint_metallic {
+                let dst = &mut metallic_ma[idx * 2..idx * 2 + 2];
+                dst[0] = brush.metallic;
+                dst[1] = dst[1].max(alpha_u8);
+            }
+            if brush.paint_camo_mask {
+                let dst = &mut camo_mask_ca[idx * 2..idx * 2 + 2];
+                dst[0] = brush.camo_passthrough;
+                dst[1] = dst[1].max(alpha_u8);
+            }
+            changed = true;
+
+            let neighbors = [
+                (x.wrapping_sub(1), y, x > 0),
+                (x + 1, y, x + 1 < w),
+                (x, y.wrapping_sub(1), y > 0),
+                (x, y + 1, y + 1 < h),
+            ];
+            for (nx, ny, ok) in neighbors {
+                if !ok {
+                    continue;
+                }
+                let nidx = ny * w + nx;
+                if visited[nidx] {
+                    continue;
+                }
+                let dr = i32::from(src_comp[nidx * 4]) - target[0];
+                let dg = i32::from(src_comp[nidx * 4 + 1]) - target[1];
+                let db = i32::from(src_comp[nidx * 4 + 2]) - target[2];
+                if (dr * dr + dg * dg + db * db) as f32 <= max_dist_sq {
+                    visited[nidx] = true;
+                    stack.push((nx, ny));
+                }
+            }
+        }
+
+        if changed {
+            self.recomposite();
+        }
+        changed
+    }
+
+    /// Paint.NET-style Rectangle or Ellipse shape (filled or crisp outline) onto the active Paint layer.
+    pub fn draw_uv_shape(
+        &mut self,
+        start_uv: Vec2,
+        end_uv: Vec2,
+        shape: ShapeKind,
+        filled: bool,
+        brush: BrushSettings,
+    ) -> bool {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let u0 = start_uv.x.min(end_uv.x).clamp(0.0, 1.0);
+        let u1 = start_uv.x.max(end_uv.x).clamp(0.0, 1.0);
+        let v0 = start_uv.y.min(end_uv.y).clamp(0.0, 1.0);
+        let v1 = start_uv.y.max(end_uv.y).clamp(0.0, 1.0);
+        if (u1 - u0) < 0.0005 || (v1 - v0) < 0.0005 {
+            return false;
+        }
+
+        let layer_idx = self.ensure_active_paint_layer();
+        let SkinLayerKind::Paint {
+            color_rgba,
+            roughness_ra,
+            metallic_ma,
+            camo_mask_ca,
+        } = &mut self.layers[layer_idx].kind
+        else {
+            return false;
+        };
+
+        let stroke_uv = (brush.radius_uv * 0.6).max(1.5 / w.max(h) as f32);
+        let x0 = ((u0 - stroke_uv).max(0.0) * w as f32).floor() as usize;
+        let x1 = ((u1 + stroke_uv).min(1.0) * w as f32).ceil() as usize;
+        let y0 = ((v0 - stroke_uv).max(0.0) * h as f32).floor() as usize;
+        let y1 = ((v1 + stroke_uv).min(1.0) * h as f32).ceil() as usize;
+
+        let cx = (u0 + u1) * 0.5;
+        let cy = (v0 + v1) * 0.5;
+        let rx = ((u1 - u0) * 0.5).max(0.0005);
+        let ry = ((v1 - v0) * 0.5).max(0.0005);
+        let alpha = brush.opacity.clamp(0.01, 1.0);
+        let alpha_u8 = (alpha * 255.0).round() as u8;
+        let mut changed = false;
+
+        for y in y0..y1.min(h) {
+            let v = (y as f32 + 0.5) / h as f32;
+            for x in x0..x1.min(w) {
+                let u = (x as f32 + 0.5) / w as f32;
+                let inside = match shape {
+                    ShapeKind::Rectangle => {
+                        let in_outer = u >= u0 && u <= u1 && v >= v0 && v <= v1;
+                        if filled {
+                            in_outer
+                        } else {
+                            let in_inner = u >= u0 + stroke_uv
+                                && u <= u1 - stroke_uv
+                                && v >= v0 + stroke_uv
+                                && v <= v1 - stroke_uv;
+                            in_outer && !in_inner
+                        }
+                    }
+                    ShapeKind::Ellipse => {
+                        let nx = (u - cx) / rx;
+                        let ny = (v - cy) / ry;
+                        let r = (nx * nx + ny * ny).sqrt();
+                        if filled {
+                            r <= 1.0
+                        } else {
+                            let inner_rx = (rx - stroke_uv).max(0.0001);
+                            let inner_ry = (ry - stroke_uv).max(0.0001);
+                            let inx = (u - cx) / inner_rx;
+                            let iny = (v - cy) / inner_ry;
+                            r <= 1.0 && (inx * inx + iny * iny).sqrt() >= 1.0
+                        }
+                    }
+                };
+                if !inside {
+                    continue;
+                }
+                let idx = y * w + x;
                 if brush.paint_color {
                     let dst = &mut color_rgba[idx * 4..idx * 4 + 4];
                     let prev_a = f32::from(dst[3]) / 255.0;
@@ -960,17 +1349,17 @@ impl TextureSlot {
                 if brush.paint_roughness {
                     let dst = &mut roughness_ra[idx * 2..idx * 2 + 2];
                     dst[0] = brush.roughness;
-                    dst[1] = dst[1].max((alpha * 255.0).round() as u8);
+                    dst[1] = dst[1].max(alpha_u8);
                 }
                 if brush.paint_metallic {
                     let dst = &mut metallic_ma[idx * 2..idx * 2 + 2];
                     dst[0] = brush.metallic;
-                    dst[1] = dst[1].max((alpha * 255.0).round() as u8);
+                    dst[1] = dst[1].max(alpha_u8);
                 }
                 if brush.paint_camo_mask {
                     let dst = &mut camo_mask_ca[idx * 2..idx * 2 + 2];
                     dst[0] = brush.camo_passthrough;
-                    dst[1] = dst[1].max((alpha * 255.0).round() as u8);
+                    dst[1] = dst[1].max(alpha_u8);
                 }
                 changed = true;
             }
@@ -1691,6 +2080,146 @@ impl SkinProject {
         Some((slot_idx, pos, nrm, uv))
     }
 
+    /// Move a layer up (higher draw order) in `slot_idx`.
+    pub fn move_layer_up(&mut self, slot_idx: usize, layer_idx: usize) -> bool {
+        let can_move = self
+            .slots
+            .get(slot_idx)
+            .is_some_and(|s| layer_idx + 1 < s.layers.len());
+        if !can_move {
+            return false;
+        }
+        self.push_undo_for_slot(slot_idx);
+        if let Some(slot) = self.slots.get_mut(slot_idx) {
+            slot.layers.swap(layer_idx, layer_idx + 1);
+            slot.active_layer = Some(layer_idx + 1);
+            slot.recomposite();
+        }
+        true
+    }
+
+    /// Move a layer down (lower draw order) in `slot_idx`.
+    pub fn move_layer_down(&mut self, slot_idx: usize, layer_idx: usize) -> bool {
+        let can_move = self
+            .slots
+            .get(slot_idx)
+            .is_some_and(|s| layer_idx > 0 && layer_idx < s.layers.len());
+        if !can_move {
+            return false;
+        }
+        self.push_undo_for_slot(slot_idx);
+        if let Some(slot) = self.slots.get_mut(slot_idx) {
+            slot.layers.swap(layer_idx, layer_idx - 1);
+            slot.active_layer = Some(layer_idx - 1);
+            slot.recomposite();
+        }
+        true
+    }
+
+    /// Duplicate a layer right above itself (Paint.NET `Ctrl+Shift+D`).
+    pub fn duplicate_layer(&mut self, slot_idx: usize, layer_idx: usize) -> bool {
+        let Some(mut dup) = self
+            .slots
+            .get(slot_idx)
+            .and_then(|s| s.layers.get(layer_idx))
+            .cloned()
+        else {
+            return false;
+        };
+        dup.name = format!("{} (Copy)", dup.name);
+        if let SkinLayerKind::ProjectedDecal3D { group_id, .. } = &mut dup.kind {
+            *group_id = None;
+        }
+        self.push_undo_for_slot(slot_idx);
+        if let Some(slot) = self.slots.get_mut(slot_idx) {
+            let insert_at = (layer_idx + 1).min(slot.layers.len());
+            slot.layers.insert(insert_at, dup);
+            slot.active_layer = Some(insert_at);
+            slot.recomposite();
+        }
+        true
+    }
+
+    /// Merge `layer_idx` down into `layer_idx - 1` (Paint.NET `Ctrl+M`) when both are Paint layers.
+    pub fn merge_layer_down(&mut self, slot_idx: usize, layer_idx: usize) -> bool {
+        let can_merge = self.slots.get(slot_idx).is_some_and(|s| {
+            layer_idx > 0
+                && layer_idx < s.layers.len()
+                && matches!(s.layers[layer_idx].kind, SkinLayerKind::Paint { .. })
+                && matches!(s.layers[layer_idx - 1].kind, SkinLayerKind::Paint { .. })
+        });
+        if !can_merge {
+            return false;
+        }
+        self.push_undo_for_slot(slot_idx);
+        if let Some(slot) = self.slots.get_mut(slot_idx) {
+            let top = slot.layers.remove(layer_idx);
+            let op = if top.visible {
+                top.opacity.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let mode = top.blend_mode;
+            if let (
+                SkinLayerKind::Paint {
+                    color_rgba: top_c,
+                    roughness_ra: top_r,
+                    metallic_ma: top_m,
+                    camo_mask_ca: top_cm,
+                },
+                SkinLayerKind::Paint {
+                    color_rgba: bot_c,
+                    roughness_ra: bot_r,
+                    metallic_ma: bot_m,
+                    camo_mask_ca: bot_cm,
+                },
+            ) = (&top.kind, &mut slot.layers[layer_idx - 1].kind)
+                && op > 0.0
+            {
+                let px = (slot.width as usize) * (slot.height as usize);
+                for i in 0..px {
+                    let sa = (f32::from(top_c[i * 4 + 3]) / 255.0) * op;
+                    if sa > 0.0 {
+                        let da = f32::from(bot_c[i * 4 + 3]) / 255.0;
+                        let out_a = sa + da * (1.0 - sa);
+                        if out_a > 0.0 {
+                            for k in 0..3 {
+                                let blended = if da > 0.0 {
+                                    blend_channel(mode, bot_c[i * 4 + k], top_c[i * 4 + k], 1.0)
+                                } else {
+                                    top_c[i * 4 + k]
+                                };
+                                let c = (f32::from(blended) * sa
+                                    + f32::from(bot_c[i * 4 + k]) * da * (1.0 - sa))
+                                    / out_a;
+                                bot_c[i * 4 + k] = c.round().clamp(0.0, 255.0) as u8;
+                            }
+                            bot_c[i * 4 + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                    let ra = (f32::from(top_r[i * 2 + 1]) / 255.0) * op;
+                    if ra > 0.0 {
+                        bot_r[i * 2] = top_r[i * 2];
+                        bot_r[i * 2 + 1] = bot_r[i * 2 + 1].max((ra * 255.0).round() as u8);
+                    }
+                    let ma = (f32::from(top_m[i * 2 + 1]) / 255.0) * op;
+                    if ma > 0.0 {
+                        bot_m[i * 2] = top_m[i * 2];
+                        bot_m[i * 2 + 1] = bot_m[i * 2 + 1].max((ma * 255.0).round() as u8);
+                    }
+                    let ca = (f32::from(top_cm[i * 2 + 1]) / 255.0) * op;
+                    if ca > 0.0 {
+                        bot_cm[i * 2] = top_cm[i * 2];
+                        bot_cm[i * 2 + 1] = bot_cm[i * 2 + 1].max((ca * 255.0).round() as u8);
+                    }
+                }
+            }
+            slot.active_layer = Some(layer_idx - 1);
+            slot.recomposite();
+        }
+        true
+    }
+
     /// Paint in 3D via raycast, optionally mirroring symmetrically across `X = 0` (wings/turrets).
     pub fn paint_3d(&mut self, ray: Ray, brush: BrushSettings) -> bool {
         let Some((slot_idx, pos, nrm, uv)) = self.pick_3d(ray) else {
@@ -1707,10 +2236,69 @@ impl SkinProject {
                 origin: mirror_pos + mirror_nrm * 0.25,
                 dir: -mirror_nrm,
             };
-            if let Some((m_slot, _, _, m_uv)) = self.pick_3d(mirror_ray) {
-                if let Some(slot) = self.slots.get_mut(m_slot) {
-                    changed |= slot.paint_uv_dab(m_uv, brush);
-                }
+            if let Some((m_slot, _, _, m_uv)) = self.pick_3d(mirror_ray)
+                && let Some(slot) = self.slots.get_mut(m_slot)
+            {
+                changed |= slot.paint_uv_dab(m_uv, brush);
+            }
+        }
+        changed
+    }
+
+    /// Erase paint in 3D via raycast (Paint.NET Eraser on 3D model, with X-symmetry support).
+    pub fn erase_3d(&mut self, ray: Ray, brush: BrushSettings) -> bool {
+        let Some((slot_idx, pos, nrm, uv)) = self.pick_3d(ray) else {
+            return false;
+        };
+        let mut changed = false;
+        if let Some(slot) = self.slots.get_mut(slot_idx) {
+            changed |= slot.erase_uv_dab(uv, brush);
+        }
+        if brush.symmetry_x {
+            let mirror_pos = Vec3::new(-pos.x, pos.y, pos.z);
+            let mirror_nrm = Vec3::new(-nrm.x, nrm.y, nrm.z).normalize_or(Vec3::Y);
+            let mirror_ray = Ray {
+                origin: mirror_pos + mirror_nrm * 0.25,
+                dir: -mirror_nrm,
+            };
+            if let Some((m_slot, _, _, m_uv)) = self.pick_3d(mirror_ray)
+                && let Some(slot) = self.slots.get_mut(m_slot)
+            {
+                changed |= slot.erase_uv_dab(m_uv, brush);
+            }
+        }
+        changed
+    }
+
+    /// Sample the composited RGB color directly from the 3D vehicle surface (Paint.NET Color Picker).
+    pub fn pick_color_3d(&self, ray: Ray) -> Option<[u8; 3]> {
+        let (slot_idx, _, _, uv) = self.pick_3d(ray)?;
+        self.slots
+            .get(slot_idx)
+            .map(|s| s.sample_composited_rgb(uv))
+    }
+
+    /// Contiguous Paint Bucket flood fill triggered by clicking on the 3D vehicle model.
+    pub fn flood_fill_3d(&mut self, ray: Ray, brush: BrushSettings, tolerance_pct: f32) -> bool {
+        let Some((slot_idx, pos, nrm, uv)) = self.pick_3d(ray) else {
+            return false;
+        };
+        self.push_undo_for_slot(slot_idx);
+        let mut changed = false;
+        if let Some(slot) = self.slots.get_mut(slot_idx) {
+            changed |= slot.flood_fill_uv(uv, brush, tolerance_pct);
+        }
+        if brush.symmetry_x {
+            let mirror_pos = Vec3::new(-pos.x, pos.y, pos.z);
+            let mirror_nrm = Vec3::new(-nrm.x, nrm.y, nrm.z).normalize_or(Vec3::Y);
+            let mirror_ray = Ray {
+                origin: mirror_pos + mirror_nrm * 0.25,
+                dir: -mirror_nrm,
+            };
+            if let Some((m_slot, _, _, m_uv)) = self.pick_3d(mirror_ray)
+                && let Some(slot) = self.slots.get_mut(m_slot)
+            {
+                changed |= slot.flood_fill_uv(m_uv, brush, tolerance_pct);
             }
         }
         changed
