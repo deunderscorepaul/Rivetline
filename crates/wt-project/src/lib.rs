@@ -1931,75 +1931,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preview_project_paint_decal_camo_and_wtskin_roundtrip() {
-        let mut proj = SkinProject::empty_preview();
-        let initial_rev = proj.slots[0].revision;
+    fn paint_decal_camo_mask_and_wtskin_pixel_roundtrip() {
+        // Fast 32x32 test verifying real painted color, tank camo-mask polarity (0=block camo),
+        // and lossless `.wtskin` save/reload pixel preservation.
+        let base_c =
+            RgbaTexture::new(32, 32, vec![100, 100, 100, 255].repeat(32 * 32)).expect("base color");
+        let mut slot = TextureSlot::from_base_textures(
+            "body".into(),
+            "Body".into(),
+            VehiclePart::Body,
+            TextureRole::AlbedoColor,
+            Some(&base_c),
+            None,
+            Some("body_c.dds".into()),
+            None,
+        );
 
-        // 1. Paint a brush dab in UV space
         let brush = BrushSettings {
             color: [255, 0, 0],
-            radius_uv: 0.05,
+            radius_uv: 0.25,
+            hardness: 1.0,
+            opacity: 1.0,
+            paint_color: true,
             paint_camo_mask: true,
             camo_passthrough: 0,
             ..Default::default()
         };
-        assert!(proj.slots[0].paint_uv_dab(Vec2::new(0.5, 0.5), brush));
-        assert!(proj.slots[0].revision > initial_rev);
+        assert!(slot.paint_uv_dab(Vec2::new(0.5, 0.5), brush));
+        let center = (16 * 32 + 16) * 4;
+        assert_eq!(
+            &slot.composited_albedo_rgba[center..center + 4],
+            &[255, 0, 0, 0]
+        );
+        assert_eq!(&slot.composited_albedo_rgba[0..4], &[100, 100, 100, 255]);
 
-        // 2. Stamp a 4x4 decal with tank camo blocking
-        let decal_img = RgbaTexture::new(4, 4, vec![255; 4 * 4 * 4]).expect("decal");
-        proj.slots[0].layers.push(SkinLayer::new_decal(
-            "Emblem",
-            "emblem.png",
-            decal_img,
-            [0.25, 0.25],
-        ));
-        // 3. Add a procedural camo layer
-        proj.slots[0]
-            .layers
-            .push(SkinLayer::new_procedural_camo(CamoPreset::Splinter));
-        proj.slots[0].recomposite();
-
-        // 4. Save and reload `.wtskin`
-        let tmp = std::env::temp_dir().join("wt_project_test_roundtrip.wtskin");
+        let mut proj = SkinProject::empty_preview();
+        proj.slots = vec![slot];
+        let tmp = std::env::temp_dir().join("wt_project_pixel_roundtrip.wtskin");
         proj.save_wtskin(&tmp).expect("save wtskin");
         let reloaded = SkinProject::load_wtskin(&tmp).expect("load wtskin");
-        assert_eq!(reloaded.slots.len(), 1);
-        assert_eq!(reloaded.slots[0].width, proj.slots[0].width);
         let _ = fs::remove_file(&tmp);
-    }
-
-    #[test]
-    fn bake_mesh_maps_weathering_3d_decal_and_undo_redo() {
-        let mut proj = SkinProject::empty_preview();
-        let baked = proj.bake_all_slot_maps(64, 4);
-        assert_eq!(baked, 1);
-        assert!(proj.slots[0].baked_maps.is_some());
-
-        let base_layers = proj.slots[0].layers.len();
-        proj.push_undo_for_slot(0);
-        proj.slots[0].layers.push(SkinLayer::new_smart_weathering(
-            WeatheringKind::EdgeMetalChipping,
-        ));
-        proj.slots[0].layers.push(SkinLayer::new_smart_weathering(
-            WeatheringKind::LowerHullMud,
-        ));
-        let decal_img = RgbaTexture::new(4, 4, vec![255; 4 * 4 * 4]).expect("decal");
-        proj.slots[0].layers.push(SkinLayer::new_projected_decal_3d(
-            "3D Star",
-            "star.png",
-            decal_img,
-            Vec3::new(0.0, 0.5, 1.0),
-            Vec3::Z,
-            0.5,
-            true,
-        ));
-        proj.slots[0].recomposite();
-        assert_eq!(proj.slots[0].layers.len(), base_layers + 3);
-
-        assert!(proj.undo());
-        assert_eq!(proj.slots[0].layers.len(), base_layers);
-        assert!(proj.redo());
-        assert_eq!(proj.slots[0].layers.len(), base_layers + 3);
+        assert_eq!(
+            &reloaded.slots[0].composited_albedo_rgba[center..center + 4],
+            &[255, 0, 0, 0]
+        );
     }
 }

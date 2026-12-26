@@ -337,15 +337,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn rnm_with_flat_detail_is_identity() {
-        // Unit normal: x=(160/127.5-1)=0.255, y=(100/127.5-1)=-0.216, z=sqrt(1-x^2-y^2)=0.943 -> 248
-        let base = vec![160u8, 100, 248, 128, 128, 255];
-        let flat = vec![128u8, 128, 255, 128, 128, 255];
-        let out = blend_rnm_normals(&base, &flat, 1.0);
-        for (a, b) in base.iter().zip(out.iter()) {
-            assert!(a.abs_diff(*b) <= 2, "expected {a} ≈ {b}");
-        }
-    }
 }

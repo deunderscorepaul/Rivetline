@@ -1,5 +1,10 @@
 # WT-SkinCraft — War Thunder 3D Custom Skin Editor
 
+> [!CAUTION]
+> **EXPERIMENTAL / NOT FUNCTIONAL — VIBECODED PROJECT**
+>
+> This repository is **100% vibecoded** (AI-generated prototype) and is **currently NOT functional** for real War Thunder skin authoring. It has **not** yet been tested end-to-end with real extracted War Thunder 3D vehicle models or verified in-game in the War Thunder hangar. Expect broken workflows, missing pieces, and rough edges—use strictly as an experimental reference or starting point at your own risk.
+
 [![CI](https://github.com/deunderscorepaul/WT-CustomSkinEditor/actions/workflows/ci.yml/badge.svg)](https://github.com/deunderscorepaul/WT-CustomSkinEditor/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![Rust Edition 2024](https://img.shields.io/badge/rust-edition%202024-orange.svg)](https://www.rust-lang.org/)

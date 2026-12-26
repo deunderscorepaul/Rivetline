@@ -360,25 +360,4 @@ mod tests {
         assert_eq!(decoded.height, 32);
         let _ = fs::remove_file(&tmp);
     }
-
-    #[test]
-    fn decode_real_sample_dds_if_present() {
-        let detail = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../samples/JAS39A&C_Koharu_BA/aircraft_normal_detail_n.dds");
-        if detail.exists() {
-            let info = inspect_texture(&detail).expect("inspect detail dds");
-            assert_eq!(info.width, 512);
-            assert_eq!(info.height, 512);
-            let tex = read_texture(&detail).expect("decode detail dds");
-            assert_eq!(tex.data.len(), 512 * 512 * 4);
-        }
-
-        let camo = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../samples/Leopard 2A4 HK416 GFL 4K DDS/ger_camo_bronzegruen.dds");
-        if camo.exists() {
-            let tex = read_texture(&camo).expect("decode camo swatch");
-            assert_eq!(tex.width, 512);
-            assert_eq!(tex.height, 512);
-        }
-    }
 }

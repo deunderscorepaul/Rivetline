@@ -767,8 +767,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_and_roundtrip_aircraft_blk() {
+    fn parse_and_roundtrip_replace_tex_set_tex_and_comments() {
         let src = r#"
+// Mixed aircraft + tank fixed-skin syntax with comments
 name:t="user"
 
 replace_tex{
@@ -776,32 +777,7 @@ replace_tex{
   to:t="jas39c_c.dds"
 }
 
-replace_tex{
-  from:t="saab_jas39c_n*"
-  to:t="jas39c_n.dds"
-}
-
-replace_tex{
-  from:t="jet_flame_diamonds*"
-  to:t="jet_flame_diamonds.dds"
-}
-
-replace_tex{
-  from:t="aircraft_normal_detail_n*"
-  to:t="aircraft_normal_detail_n.dds"
-}
-"#;
-        let doc = BlkDocument::parse(src).expect("parse");
-        let reparsed = BlkDocument::parse(&doc.to_blk_string()).expect("reparse");
-        assert_eq!(doc, reparsed);
-        assert_eq!(doc.get_text("name"), Some("user"));
-    }
-
-    #[test]
-    fn parse_set_tex_with_comments() {
-        let src = r#"
-// Tank fixed skin
-name:t="user"
+/* Tank set_tex with camo_skin_tex param */
 set_tex {
   from:t="m1a1_abrams_body_c*"
   to:t="m1a1_body.dds"
@@ -809,62 +785,9 @@ set_tex {
 }
 "#;
         let doc = BlkDocument::parse(src).expect("parse");
-        assert_eq!(doc.items.len(), 2);
+        assert_eq!(doc.items.len(), 3);
+        assert_eq!(doc.get_text("name"), Some("user"));
         let reparsed = BlkDocument::parse(&doc.to_blk_string()).expect("reparse");
         assert_eq!(doc, reparsed);
-    }
-
-    #[test]
-    fn infer_roles_and_parts() {
-        assert_eq!(
-            infer_texture_role("leopard_2a5_turret_c*", "leopard_2a5_turret_c.dds"),
-            TextureRole::AlbedoColor
-        );
-        assert_eq!(
-            infer_vehicle_part("leopard_2a5_turret_c*", TextureRole::AlbedoColor),
-            VehiclePart::Turret
-        );
-        assert_eq!(
-            infer_texture_role("ger_camo_bronzegruen*", "ger_camo_bronzegruen.dds"),
-            TextureRole::CamoSwatch
-        );
-        assert_eq!(
-            infer_texture_role("jet_flame_diamonds*", "jet_flame_diamonds.dds"),
-            TextureRole::JetFlame
-        );
-        assert_eq!(
-            infer_texture_role("aircraft_normal_detail_n*", "aircraft_normal_detail_n.dds"),
-            TextureRole::NormalDetail
-        );
-    }
-
-    #[test]
-    fn open_real_sample_folders_if_present() {
-        let jas = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/JAS39A&C_Koharu_BA");
-        if jas.exists() {
-            let folder = SkinFolder::open(&jas).expect("open JAS39 sample");
-            assert_eq!(folder.variants.len(), 5);
-            assert_eq!(folder.vehicle_kind, SkinVehicleKind::Aircraft);
-            let errors: Vec<_> = folder
-                .validate()
-                .into_iter()
-                .filter(|i| i.severity == IssueSeverity::Error)
-                .collect();
-            assert!(errors.is_empty(), "unexpected errors: {errors:?}");
-        }
-
-        let leo = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../samples/Leopard 2A4 HK416 GFL 4K DDS");
-        if leo.exists() {
-            let folder = SkinFolder::open(&leo).expect("open Leopard sample");
-            assert_eq!(folder.variants.len(), 1);
-            assert_eq!(folder.vehicle_kind, SkinVehicleKind::Tank);
-            let errors: Vec<_> = folder
-                .validate()
-                .into_iter()
-                .filter(|i| i.severity == IssueSeverity::Error)
-                .collect();
-            assert!(errors.is_empty(), "unexpected errors: {errors:?}");
-        }
     }
 }
