@@ -7,7 +7,7 @@
 //! - Hardware `Depth32Float` offscreen target blitted cleanly into `egui`'s render pass
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
 use egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor};
@@ -90,6 +90,14 @@ pub struct MeshUpload {
     pub draws: Vec<(usize, u32, u32)>,
 }
 
+/// Shared revision tracker committed inside `CallbackTrait::prepare` so discarded `egui`
+/// sizing passes or clipped frames can never drop a pending mesh or texture upload.
+#[derive(Default)]
+struct UploadedRevisions {
+    mesh_rev: u64,
+    slot_revs: HashMap<usize, u64>,
+}
+
 /// Frame parameters passed from the `egui` UI into `egui_wgpu::Callback`.
 pub struct ViewportCallback {
     pub width_px: u32,
@@ -104,20 +112,22 @@ pub struct ViewportCallback {
     pub camo_swatch_slot: Option<usize>,
     pub mesh_upload: Option<MeshUpload>,
     pub slot_uploads: Vec<SlotUpload>,
+    uploaded: Arc<Mutex<UploadedRevisions>>,
 }
 
 /// Snapshot helper that prepares a [`ViewportCallback`] from the live [`SkinProject`].
 /// Tracks uploaded revisions so unchanged 4K textures are never re-copied or re-uploaded.
 #[derive(Default)]
 pub struct ViewportSyncState {
-    pub uploaded_mesh_rev: u64,
-    pub uploaded_slot_revs: HashMap<usize, u64>,
+    uploaded: Arc<Mutex<UploadedRevisions>>,
 }
 
 impl ViewportSyncState {
     pub fn invalidate_all(&mut self) {
-        self.uploaded_mesh_rev = 0;
-        self.uploaded_slot_revs.clear();
+        if let Ok(mut guard) = self.uploaded.lock() {
+            guard.mesh_rev = 0;
+            guard.slot_revs.clear();
+        }
     }
 
     pub fn build_callback(
@@ -132,8 +142,13 @@ impl ViewportSyncState {
         show_symmetry_guide: bool,
     ) -> ViewportCallback {
         let aspect = (width_px.max(1) as f32) / (height_px.max(1) as f32);
-        let mesh_upload = if self.uploaded_mesh_rev != project.mesh_revision {
-            self.uploaded_mesh_rev = project.mesh_revision;
+        let (uploaded_mesh_rev, uploaded_slot_revs) = self
+            .uploaded
+            .lock()
+            .map(|g| (g.mesh_rev, g.slot_revs.clone()))
+            .unwrap_or_default();
+
+        let mesh_upload = if uploaded_mesh_rev != project.mesh_revision {
             Some(build_mesh_upload(
                 &project.mesh,
                 &project.material_to_slot,
@@ -146,8 +161,7 @@ impl ViewportSyncState {
 
         let mut slot_uploads = Vec::new();
         for (idx, slot) in project.slots.iter().enumerate() {
-            if self.uploaded_slot_revs.get(&idx).copied() != Some(slot.revision) {
-                self.uploaded_slot_revs.insert(idx, slot.revision);
+            if uploaded_slot_revs.get(&idx).copied() != Some(slot.revision) {
                 slot_uploads.push(SlotUpload {
                     slot_index: idx,
                     revision: slot.revision,
@@ -173,6 +187,7 @@ impl ViewportSyncState {
             camo_swatch_slot: project.camo_swatch_slot,
             mesh_upload,
             slot_uploads,
+            uploaded: Arc::clone(&self.uploaded),
         }
     }
 }
@@ -668,6 +683,9 @@ impl CallbackTrait for ViewportCallback {
                 index_buf,
                 draws: m.draws.clone(),
             });
+            if let Ok(mut guard) = self.uploaded.lock() {
+                guard.mesh_rev = m.revision;
+            }
         }
 
         // 2. Upload any modified slot textures
@@ -682,6 +700,9 @@ impl CallbackTrait for ViewportCallback {
                 &up.normal_gl_rgba,
             );
             renderer.slots.insert(up.slot_index, gpu_slot);
+            if let Ok(mut guard) = self.uploaded.lock() {
+                guard.slot_revs.insert(up.slot_index, up.revision);
+            }
         }
 
         // 3. Update frame uniforms
@@ -763,9 +784,9 @@ impl CallbackTrait for ViewportCallback {
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.11,
-                            g: 0.13,
-                            b: 0.16,
+                            r: 0.067,
+                            g: 0.078,
+                            b: 0.102,
                             a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,
