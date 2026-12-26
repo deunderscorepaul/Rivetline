@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "wt-skincraft": {
+      "command": "cargo",
+      "args": ["run", "--release", "-q", "-p", "wt-skincraft-cli", "--", "mcp"]
+    }
+  }
+}

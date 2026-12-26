@@ -7,6 +7,7 @@ members = [
     "crates/wt-model-bridge",
     "crates/wt-project",
     "crates/wt-viewport",
+    "crates/wt-automation",
     "apps/wt-skincraft-cli",
     "apps/wt-skincraft",
 ]
@@ -24,6 +25,7 @@ wt-dagor-pbr = { path = "crates/wt-dagor-pbr" }
 wt-model-bridge = { path = "crates/wt-model-bridge" }
 wt-project = { path = "crates/wt-project" }
 wt-viewport = { path = "crates/wt-viewport" }
+wt-automation = { path = "crates/wt-automation" }
 
 # Upstream Craft App Suite crates (wrapped unmodified, no forks)
 texturecraft-core = { git = "https://github.com/storytold/texturecraft", rev = "b7ce09a0476635466e057dc75b9cc1540ddce437" }

@@ -131,6 +131,15 @@ enum Commands {
         /// Path to `.glb`, `.gltf`, or `.obj` model file
         mesh: PathBuf,
     },
+    /// Run the Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio for AI agents
+    Mcp,
+    /// Execute a headless JSON array of MCP tool calls (batch skin automation recipe)
+    RunScript {
+        /// Path to a JSON script file (`[{"tool": "...", "args": {...}}, ...]`)
+        script: PathBuf,
+    },
+    /// Print all available MCP tool names and descriptions
+    Tools,
 }
 
 fn main() -> Result<()> {
@@ -166,6 +175,24 @@ fn main() -> Result<()> {
             cmd_inspect_vehicle(&wtveh, bind_skin.as_deref())
         }
         Commands::InspectMesh { mesh } => cmd_inspect_mesh(&mesh),
+        Commands::Mcp => {
+            let stdin = std::io::stdin();
+            let stdout = std::io::stdout();
+            wt_automation::serve_mcp_stdio(stdin.lock(), stdout.lock())
+        }
+        Commands::RunScript { script } => {
+            let results = wt_automation::run_script_file(&script)?;
+            println!("{}", serde_json::to_string_pretty(&results)?);
+            Ok(())
+        }
+        Commands::Tools => {
+            for t in wt_automation::AgentSession::tool_definitions() {
+                let name = t["name"].as_str().unwrap_or("");
+                let desc = t["description"].as_str().unwrap_or("");
+                println!("{name:<26} {desc}");
+            }
+            Ok(())
+        }
     }
 }
 

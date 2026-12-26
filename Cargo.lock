@@ -7620,6 +7620,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "wt-automation"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "glam 0.30.10",
+ "image",
+ "serde",
+ "serde_json",
+ "texturecraft-geom",
+ "wt-blk",
+ "wt-dds",
+ "wt-project",
+]
+
+[[package]]
 name = "wt-blk"
 version = "0.1.0"
 dependencies = [
@@ -7723,6 +7738,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "serde_json",
+ "wt-automation",
  "wt-blk",
  "wt-dagor-pbr",
  "wt-dds",

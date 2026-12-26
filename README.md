@@ -39,6 +39,8 @@ Built by composing the open-source **Craft App Suite** ([`storytold/texturecraft
   - True **3D world-space frustum decal projection** across curved armor/fuselage UV seams with depth & angle culling, `X = 0` mirroring, and automatic tank-camo blocking under decals.
   - Parallel **Mesh Map Baker** (Ambient Occlusion, Curvature, World Height, Up-Normal) driving non-destructive **Smart Weathering** layers (*Bare-Metal Edge Chipping*, *Crevice Grime (AO)*, *Lower-Hull Mud & Dust*, *Top Dust / Frost*) and **Tri-Planar 3D Seam-Free Camouflage**.
   - Full stroke-grouped **Undo / Redo** (`Cmd/Ctrl+Z`, `Cmd/Ctrl+Shift+Z`).
+- **AI Agent Ready (Built-In MCP Server):**
+  - Ships a headless **Model Context Protocol (MCP)** JSON-RPC 2.0 server (`wt-skincraft-cli mcp`) with **22 skin-editing tools** (similar to Craft Apps) so AI agents (Antigravity, Claude Code, Cursor, Gemini CLI) can open skins, attach 3D models, paint strokes, project 3D/2D decals, apply procedural camo & smart weathering, visually inspect preview PNGs, and export directly from prompts. See [docs/mcp.md](docs/mcp.md) and [.mcp.json](.mcp.json).
 - **War Thunder–Ready Exports:**
   - **Quick Export (`TGA32`)** & one-key **Quick Re-Export (`Cmd/Ctrl+E`)** for sub-second in-hangar `Alt+F9` hot-reload iteration.
   - **Publish Export (`DXT5` / `BC3` DDS + Mipmaps)** plus one-click **WT Live `.zip` Bundle** packaging with multi-variant `.blk` files.
