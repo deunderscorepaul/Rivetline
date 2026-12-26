@@ -15,7 +15,9 @@ use image::{ImageFormat, RgbaImage};
 use texturecraft_geom::OrbitCamera;
 use wt_blk::{MappingKind, SkinVehicleKind, TextureMapping};
 use wt_dds::{ExportFormat, ExportOptions, RgbaTexture, read_texture};
-use wt_project::{BrushSettings, CamoPreset, SkinLayer, SkinLayerKind, SkinProject, VariantTarget};
+use wt_project::{
+    BrushSettings, CamoPreset, SkinLayer, SkinLayerKind, SkinProject, VariantTarget, WeatheringKind,
+};
 use wt_viewport::{ViewMode, ViewportRenderer, ViewportSyncState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +51,11 @@ struct WtSkinCraftApp {
     active_tool: ActiveTool,
     brush: BrushSettings,
     pending_decal: Option<PendingDecal>,
+    /// Use true 3D frustum projection when clicking the 3D viewport with the Decal tool.
+    decal_project_3d: bool,
+    decal_mirror_x: bool,
+    /// Last `UserSkins` folder exported to (enables one-click `Cmd/Ctrl+E` quick re-export).
+    last_export_dir: Option<PathBuf>,
     /// Cached egui 2D preview texture for the active slot `(slot_idx, revision, view_mode, handle)`.
     uv_preview_cache: Option<(usize, u64, ViewMode, egui::TextureHandle)>,
     /// Text inputs for adding a new sibling `.blk` variant.
@@ -134,6 +141,9 @@ impl WtSkinCraftApp {
             active_tool,
             brush: BrushSettings::default(),
             pending_decal: None,
+            decal_project_3d: true,
+            decal_mirror_x: false,
+            last_export_dir: None,
             uv_preview_cache: None,
             new_variant_id: String::new(),
             new_variant_old_prefix: String::new(),
@@ -150,16 +160,19 @@ impl WtSkinCraftApp {
 
     fn open_skin_dir(&mut self, dir: &Path) {
         let prev_pack = self.project.vehicle_pack.clone();
+        let prev_label = self.project.mesh_label.clone();
+        let prev_mesh = prev_label.is_some().then(|| self.project.mesh.clone());
         match SkinProject::open_skin_folder(dir) {
             Ok(mut proj) => {
-                // Re-attach current 3D `.wtveh` model if user already loaded one
-                if let Some(pack) = prev_pack {
-                    if let Ok(mesh) = pack.to_texturecraft_mesh() {
-                        proj.bvh = texturecraft_geom::Bvh::new(&mesh);
-                        proj.mesh = mesh;
-                        proj.vehicle_pack = Some(pack);
-                        proj.mesh_revision = proj.mesh_revision.wrapping_add(1);
-                    }
+                // Re-attach current 3D `.wtveh` or `.glb`/`.obj` model if user already loaded one
+                if let Some(mesh) = prev_mesh {
+                    proj.bvh = texturecraft_geom::Bvh::new(&mesh);
+                    let mat_count = mesh.materials.len().max(1);
+                    proj.material_to_slot = vec![Some(proj.active_slot); mat_count];
+                    proj.mesh = mesh;
+                    proj.vehicle_pack = prev_pack;
+                    proj.mesh_label = prev_label;
+                    proj.mesh_revision = proj.mesh_revision.wrapping_add(1);
                 }
                 self.status_line = format!(
                     "Opened `{}` ({:?}, {} slots, {} `.blk` variant(s))",
@@ -202,6 +215,73 @@ impl WtSkinCraftApp {
         }
     }
 
+    fn import_external_mesh(&mut self, path: &Path) {
+        match self.project.attach_external_mesh(path) {
+            Ok(()) => {
+                self.viewport_sync.invalidate_all();
+                self.uv_preview_cache = None;
+                self.frame_camera();
+                self.status_line = format!(
+                    "Imported 3D mesh `{}` ({} tris, {} materials)",
+                    self.project.mesh_label.as_deref().unwrap_or("mesh"),
+                    self.project.mesh.triangle_count(),
+                    self.project.mesh.materials.len()
+                );
+            }
+            Err(e) => {
+                self.status_line = format!("Error importing 3D mesh: {e:#}");
+            }
+        }
+    }
+
+    fn quick_reexport(&mut self) {
+        if let Some(dir) = self.last_export_dir.clone() {
+            let opts = ExportOptions {
+                format: ExportFormat::Tga32,
+                generate_mipmaps: false,
+                high_quality: false,
+            };
+            match self.project.export_to_userskins(&dir, opts) {
+                Ok(files) => {
+                    self.status_line = format!(
+                        "Quick-synced {} TGA/BLK file(s) to {} — press Alt+F9 in War Thunder!",
+                        files.len(),
+                        dir.display()
+                    );
+                }
+                Err(e) => self.status_line = format!("Quick sync failed: {e:#}"),
+            }
+        } else {
+            self.export_skin(ExportFormat::Tga32, false);
+        }
+    }
+
+    fn export_wt_live_zip(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("WT Live Zip Bundle", &["zip"])
+            .set_file_name(format!("{}.zip", self.project.title))
+            .save_file()
+        else {
+            return;
+        };
+        let opts = ExportOptions {
+            format: ExportFormat::DdsBc3,
+            generate_mipmaps: true,
+            high_quality: false,
+        };
+        match self.project.export_wt_live_zip(&path, opts) {
+            Ok(count) => {
+                self.status_line = format!(
+                    "Published WT Live bundle ({count} DXT5/BLK files) -> {}",
+                    path.display()
+                );
+            }
+            Err(e) => {
+                self.status_line = format!("WT Live ZIP export failed: {e:#}");
+            }
+        }
+    }
+
     fn export_skin(&mut self, format: ExportFormat, generate_mipmaps: bool) {
         let Some(dir) = rfd::FileDialog::new()
             .set_title("Choose UserSkins Export Folder")
@@ -209,6 +289,7 @@ impl WtSkinCraftApp {
         else {
             return;
         };
+        self.last_export_dir = Some(dir.clone());
         let opts = ExportOptions {
             format,
             generate_mipmaps,
@@ -300,29 +381,54 @@ impl WtSkinCraftApp {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
+        let mut do_undo = false;
+        let mut do_redo = false;
+        let mut do_quick_export = false;
         ctx.input(|i| {
-            if i.key_pressed(egui::Key::Num1) {
-                self.view_mode = ViewMode::FinalPbr;
-            } else if i.key_pressed(egui::Key::Num2) {
-                self.view_mode = ViewMode::Albedo;
-            } else if i.key_pressed(egui::Key::Num3) {
-                self.view_mode = ViewMode::CamoMask;
-            } else if i.key_pressed(egui::Key::Num4) {
-                self.view_mode = ViewMode::Roughness;
-            } else if i.key_pressed(egui::Key::Num5) {
-                self.view_mode = ViewMode::Metallic;
-            } else if i.key_pressed(egui::Key::Num6) {
-                self.view_mode = ViewMode::Normals;
-            } else if i.key_pressed(egui::Key::Num7) {
-                self.view_mode = ViewMode::UvChecker;
-            } else if i.key_pressed(egui::Key::F) {
-                self.frame_camera();
-            } else if i.key_pressed(egui::Key::B) {
-                self.active_tool = ActiveTool::Brush;
-            } else if i.key_pressed(egui::Key::V) {
-                self.active_tool = ActiveTool::Orbit;
+            let cmd = i.modifiers.command;
+            if cmd && i.key_pressed(egui::Key::Z) {
+                if i.modifiers.shift {
+                    do_redo = true;
+                } else {
+                    do_undo = true;
+                }
+            } else if cmd && i.key_pressed(egui::Key::Y) {
+                do_redo = true;
+            } else if cmd && i.key_pressed(egui::Key::E) {
+                do_quick_export = true;
+            } else if !cmd {
+                if i.key_pressed(egui::Key::Num1) {
+                    self.view_mode = ViewMode::FinalPbr;
+                } else if i.key_pressed(egui::Key::Num2) {
+                    self.view_mode = ViewMode::Albedo;
+                } else if i.key_pressed(egui::Key::Num3) {
+                    self.view_mode = ViewMode::CamoMask;
+                } else if i.key_pressed(egui::Key::Num4) {
+                    self.view_mode = ViewMode::Roughness;
+                } else if i.key_pressed(egui::Key::Num5) {
+                    self.view_mode = ViewMode::Metallic;
+                } else if i.key_pressed(egui::Key::Num6) {
+                    self.view_mode = ViewMode::Normals;
+                } else if i.key_pressed(egui::Key::Num7) {
+                    self.view_mode = ViewMode::UvChecker;
+                } else if i.key_pressed(egui::Key::F) {
+                    self.frame_camera();
+                } else if i.key_pressed(egui::Key::B) {
+                    self.active_tool = ActiveTool::Brush;
+                } else if i.key_pressed(egui::Key::V) {
+                    self.active_tool = ActiveTool::Orbit;
+                }
             }
         });
+        if do_undo && self.project.undo() {
+            self.status_line = "Undo".into();
+        }
+        if do_redo && self.project.redo() {
+            self.status_line = "Redo".into();
+        }
+        if do_quick_export {
+            self.quick_reexport();
+        }
     }
 
     fn render_top_bar(&mut self, ui: &mut egui::Ui) {
@@ -345,6 +451,18 @@ impl WtSkinCraftApp {
                             .pick_file()
                         {
                             self.attach_wtveh(&file);
+                        }
+                    }
+                    if ui
+                        .button("Import 3D Model (.glb / .gltf / .obj)...")
+                        .clicked()
+                    {
+                        ui.close();
+                        if let Some(file) = rfd::FileDialog::new()
+                            .add_filter("3D Models", &["glb", "gltf", "obj"])
+                            .pick_file()
+                        {
+                            self.import_external_mesh(&file);
                         }
                     }
                     ui.separator();
@@ -401,13 +519,41 @@ impl WtSkinCraftApp {
                         self.export_skin(ExportFormat::Tga32, false);
                     }
                     if ui
-                        .button("Publish Export (DXT5 BC3 DDS + Mipmaps)...")
+                        .add_enabled(
+                            self.last_export_dir.is_some(),
+                            egui::Button::new("Quick Re-Export Last Folder (Cmd/Ctrl+E)"),
+                        )
+                        .clicked()
+                    {
+                        ui.close();
+                        self.quick_reexport();
+                    }
+                    if ui
+                        .button("Publish Export Folder (DXT5 BC3 DDS + Mipmaps)...")
                         .clicked()
                     {
                         ui.close();
                         self.export_skin(ExportFormat::DdsBc3, true);
                     }
+                    if ui.button("Publish WT Live Bundle (.zip)...").clicked() {
+                        ui.close();
+                        self.export_wt_live_zip();
+                    }
                 });
+
+                ui.separator();
+                if ui
+                    .add_enabled(self.project.can_undo(), egui::Button::new("Undo"))
+                    .clicked()
+                {
+                    self.project.undo();
+                }
+                if ui
+                    .add_enabled(self.project.can_redo(), egui::Button::new("Redo"))
+                    .clicked()
+                {
+                    self.project.redo();
+                }
 
                 ui.separator();
                 ui.label(egui::RichText::new(&self.project.title).strong());
@@ -463,8 +609,8 @@ impl WtSkinCraftApp {
                     }
                     if chosen != self.project.active_slot {
                         self.project.active_slot = chosen;
-                        // When using the preview orb (no `.wtveh`), remap orb material to the selected slot!
-                        if self.project.vehicle_pack.is_none() {
+                        // When using the preview orb (no `.wtveh` / external mesh), remap orb material to the selected slot!
+                        if self.project.mesh_label.is_none() {
                             for m in &mut self.project.material_to_slot {
                                 *m = Some(chosen);
                             }
@@ -545,6 +691,13 @@ impl WtSkinCraftApp {
                             }
                         }
                         ActiveTool::DecalStamp => {
+                            ui.checkbox(
+                                &mut self.decal_project_3d,
+                                "3D Frustum Projection (Seam-Free)",
+                            );
+                            if self.decal_project_3d {
+                                ui.checkbox(&mut self.decal_mirror_x, "Mirror Across X = 0");
+                            }
                             if ui.button("Load Decal Image (PNG/WEBP/TGA)...").clicked() {
                                 if let Some(path) = rfd::FileDialog::new()
                                     .add_filter("Images", &["png", "webp", "tga", "jpg", "jpeg"])
@@ -584,8 +737,41 @@ impl WtSkinCraftApp {
                     ui.heading("Procedural Camo");
                     for preset in CamoPreset::ALL {
                         if ui.button(format!("+ {}", preset.label())).clicked() {
-                            if let Some(slot) = self.project.slots.get_mut(self.project.active_slot) {
+                            let active = self.project.active_slot;
+                            self.project.push_undo_for_slot(active);
+                            if let Some(slot) = self.project.slots.get_mut(active) {
                                 slot.layers.push(SkinLayer::new_procedural_camo(preset));
+                                slot.active_layer = Some(slot.layers.len() - 1);
+                                slot.recomposite();
+                            }
+                        }
+                    }
+
+                    ui.separator();
+                    ui.heading("Smart Weathering");
+                    if ui
+                        .button("Bake Mesh Maps (AO / Curvature / Height)")
+                        .clicked()
+                    {
+                        let n = self.project.bake_all_slot_maps(512, 12);
+                        self.status_line = format!(
+                            "Baked AO, Curvature, Height & World-Space maps for {n} slot(s)."
+                        );
+                    }
+                    for wkind in WeatheringKind::ALL {
+                        if ui.button(format!("+ {}", wkind.label())).clicked() {
+                            let active = self.project.active_slot;
+                            if self
+                                .project
+                                .slots
+                                .get(active)
+                                .is_some_and(|s| s.baked_maps.is_none())
+                            {
+                                self.project.bake_all_slot_maps(512, 12);
+                            }
+                            self.project.push_undo_for_slot(active);
+                            if let Some(slot) = self.project.slots.get_mut(active) {
+                                slot.layers.push(SkinLayer::new_smart_weathering(wkind));
                                 slot.active_layer = Some(slot.layers.len() - 1);
                                 slot.recomposite();
                             }
@@ -723,10 +909,58 @@ impl WtSkinCraftApp {
                                             )
                                             .changed();
                                     }
+                                    SkinLayerKind::ProjectedDecal3D {
+                                        size_m,
+                                        depth_m,
+                                        angle_cutoff_deg,
+                                        rotation_deg,
+                                        mirror_x,
+                                        block_tank_camo,
+                                        ..
+                                    } => {
+                                        dirty |= ui
+                                            .add(
+                                                egui::Slider::new(&mut size_m[0], 0.05..=6.0)
+                                                    .text("Size W"),
+                                            )
+                                            .changed();
+                                        dirty |= ui
+                                            .add(
+                                                egui::Slider::new(&mut size_m[1], 0.05..=6.0)
+                                                    .text("Size H"),
+                                            )
+                                            .changed();
+                                        dirty |= ui
+                                            .add(
+                                                egui::Slider::new(depth_m, 0.05..=3.0)
+                                                    .text("Depth"),
+                                            )
+                                            .changed();
+                                        dirty |= ui
+                                            .add(
+                                                egui::Slider::new(angle_cutoff_deg, 15.0..=90.0)
+                                                    .text("Angle °"),
+                                            )
+                                            .changed();
+                                        dirty |= ui
+                                            .add(
+                                                egui::Slider::new(rotation_deg, -180.0..=180.0)
+                                                    .text("Rot °"),
+                                            )
+                                            .changed();
+                                        dirty |= ui.checkbox(mirror_x, "Mirror X = 0").changed();
+                                        dirty |= ui
+                                            .checkbox(
+                                                block_tank_camo,
+                                                "Block Tank Camo Under Decal",
+                                            )
+                                            .changed();
+                                    }
                                     SkinLayerKind::ProceduralCamo {
                                         scale,
                                         seed,
                                         block_tank_camo,
+                                        triplanar_3d,
                                         ..
                                     } => {
                                         dirty |= ui
@@ -735,6 +969,33 @@ impl WtSkinCraftApp {
                                         dirty |= ui
                                             .add(egui::Slider::new(seed, 0..=9999).text("Seed"))
                                             .changed();
+                                        dirty |= ui
+                                            .checkbox(triplanar_3d, "Tri-Planar 3D (Seam-Free)")
+                                            .changed();
+                                        dirty |= ui
+                                            .checkbox(block_tank_camo, "Block In-Game Camo")
+                                            .changed();
+                                    }
+                                    SkinLayerKind::SmartWeathering {
+                                        intensity,
+                                        threshold,
+                                        color,
+                                        block_tank_camo,
+                                        ..
+                                    } => {
+                                        dirty |= ui
+                                            .add(
+                                                egui::Slider::new(intensity, 0.0..=2.0)
+                                                    .text("Intensity"),
+                                            )
+                                            .changed();
+                                        dirty |= ui
+                                            .add(
+                                                egui::Slider::new(threshold, 0.05..=0.95)
+                                                    .text("Threshold"),
+                                            )
+                                            .changed();
+                                        dirty |= ui.color_edit_button_srgb(color).changed();
                                         dirty |= ui
                                             .checkbox(block_tank_camo, "Block In-Game Camo")
                                             .changed();
@@ -856,25 +1117,42 @@ impl WtSkinCraftApp {
                 if self.active_tool == ActiveTool::Brush
                     && resp_3d.dragged_by(egui::PointerButton::Primary)
                 {
+                    if resp_3d.drag_started_by(egui::PointerButton::Primary) {
+                        if let Some((slot_idx, _, _, _)) = self.project.pick_3d(ray) {
+                            self.project.push_undo_for_slot(slot_idx);
+                        }
+                    }
                     self.project.paint_3d(ray, self.brush);
                 } else if self.active_tool == ActiveTool::DecalStamp
                     && resp_3d.clicked_by(egui::PointerButton::Primary)
                 {
-                    if let (Some((slot_idx, _, _, uv)), Some(decal)) =
-                        (self.project.pick_3d(ray), self.pending_decal.as_ref())
-                    {
-                        if let Some(slot) = self.project.slots.get_mut(slot_idx) {
-                            let layer = SkinLayer::new_decal(
-                                format!("Decal: {}", decal.name),
-                                decal.name.clone(),
-                                decal.image.clone(),
-                                [uv.x.rem_euclid(1.0), uv.y.rem_euclid(1.0)],
-                            );
-                            slot.layers.push(layer);
-                            slot.active_layer = Some(slot.layers.len() - 1);
-                            slot.recomposite();
-                            self.project.active_slot = slot_idx;
-                            self.status_line = format!("Stamped decal `{}` in 3D!", decal.name);
+                    if let Some(decal) = self.pending_decal.as_ref() {
+                        let name = decal.name.clone();
+                        let img = decal.image.clone();
+                        if self.decal_project_3d {
+                            if self
+                                .project
+                                .project_decal_3d(ray, &name, img, self.decal_mirror_x)
+                                .is_some()
+                            {
+                                self.status_line =
+                                    format!("Projected 3D frustum decal `{name}` onto vehicle!");
+                            }
+                        } else if let Some((slot_idx, _, _, uv)) = self.project.pick_3d(ray) {
+                            self.project.push_undo_for_slot(slot_idx);
+                            if let Some(slot) = self.project.slots.get_mut(slot_idx) {
+                                let layer = SkinLayer::new_decal(
+                                    format!("Decal: {name}"),
+                                    name.clone(),
+                                    img,
+                                    [uv.x.rem_euclid(1.0), uv.y.rem_euclid(1.0)],
+                                );
+                                slot.layers.push(layer);
+                                slot.active_layer = Some(slot.layers.len() - 1);
+                                slot.recomposite();
+                                self.project.active_slot = slot_idx;
+                                self.status_line = format!("Stamped UV decal `{name}` in 3D!");
+                            }
                         }
                     }
                 }
@@ -894,15 +1172,11 @@ impl WtSkinCraftApp {
                 .add(egui_wgpu::Callback::new_paint_callback(rect_3d, cb));
 
             // Subtle viewport overlay badge
-            let badge = if let Some(pack) = &self.project.vehicle_pack {
-                format!(
-                    "3D: {} — {}",
-                    pack.manifest.model_name,
-                    self.view_mode.label()
-                )
+            let badge = if let Some(label) = &self.project.mesh_label {
+                format!("3D: {label} — {}", self.view_mode.label())
             } else {
                 format!(
-                    "3D Preview — {} (attach .wtveh for vehicle mesh)",
+                    "3D Preview — {} (import .wtveh / .glb / .obj)",
                     self.view_mode.label()
                 )
             };
@@ -952,28 +1226,32 @@ impl WtSkinCraftApp {
                         if self.active_tool == ActiveTool::Brush
                             && uv_resp.dragged_by(egui::PointerButton::Primary)
                         {
-                            if let Some(slot) = self.project.slots.get_mut(self.project.active_slot)
-                            {
+                            let active = self.project.active_slot;
+                            if uv_resp.drag_started_by(egui::PointerButton::Primary) {
+                                self.project.push_undo_for_slot(active);
+                            }
+                            if let Some(slot) = self.project.slots.get_mut(active) {
                                 slot.paint_uv_dab(Vec2::new(u, v), self.brush);
                             }
                         } else if self.active_tool == ActiveTool::DecalStamp
                             && uv_resp.clicked_by(egui::PointerButton::Primary)
                         {
                             if let Some(decal) = self.pending_decal.as_ref() {
-                                if let Some(slot) =
-                                    self.project.slots.get_mut(self.project.active_slot)
-                                {
+                                let active = self.project.active_slot;
+                                let dname = decal.name.clone();
+                                let dimg = decal.image.clone();
+                                self.project.push_undo_for_slot(active);
+                                if let Some(slot) = self.project.slots.get_mut(active) {
                                     slot.layers.push(SkinLayer::new_decal(
-                                        format!("Decal: {}", decal.name),
-                                        decal.name.clone(),
-                                        decal.image.clone(),
+                                        format!("Decal: {dname}"),
+                                        dname.clone(),
+                                        dimg,
                                         [u, v],
                                     ));
                                     slot.active_layer = Some(slot.layers.len() - 1);
                                     slot.recomposite();
                                     self.status_line = format!(
-                                        "Stamped decal `{}` on 2D UV ({u:.2}, {v:.2})",
-                                        decal.name
+                                        "Stamped decal `{dname}` on 2D UV ({u:.2}, {v:.2})"
                                     );
                                 }
                             }

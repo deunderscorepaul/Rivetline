@@ -17,7 +17,8 @@ use wt_blk::{IssueSeverity, SkinFolder, SkinVehicleKind, TextureRole};
 use wt_dagor_pbr::{pack_dagor_normal, pack_tank_color, unpack_dagor_normal, unpack_tank_color};
 use wt_dds::{ExportFormat, ExportOptions, inspect_texture, read_texture, write_texture};
 use wt_model_bridge::{
-    VehiclePack, detect_war_thunder_dirs, discover_vehicles, pack_vehicle_from_wt,
+    VehiclePack, detect_war_thunder_dirs, discover_vehicles, load_external_mesh,
+    pack_vehicle_from_wt,
 };
 
 #[derive(Parser)]
@@ -125,6 +126,11 @@ enum Commands {
         #[arg(long)]
         bind_skin: Option<PathBuf>,
     },
+    /// Inspect an external 3D model (.glb, .gltf, or .obj) and verify TextureCraft mesh & UV validity
+    InspectMesh {
+        /// Path to `.glb`, `.gltf`, or `.obj` model file
+        mesh: PathBuf,
+    },
 }
 
 fn main() -> Result<()> {
@@ -159,6 +165,7 @@ fn main() -> Result<()> {
         Commands::InspectVehicle { wtveh, bind_skin } => {
             cmd_inspect_vehicle(&wtveh, bind_skin.as_deref())
         }
+        Commands::InspectMesh { mesh } => cmd_inspect_mesh(&mesh),
     }
 }
 
@@ -553,6 +560,31 @@ fn cmd_inspect_vehicle(wtveh: &Path, bind_skin: Option<&Path>) -> Result<()> {
                 );
             }
         }
+    }
+    Ok(())
+}
+
+fn cmd_inspect_mesh(path: &Path) -> Result<()> {
+    let model = load_external_mesh(path)?;
+    println!("External 3D Model: {}", path.display());
+    println!(
+        "Name             : {} ({:?})",
+        model.name, model.vehicle_kind
+    );
+    println!(
+        "Geometry         : {} vertices, {} triangles, {} submeshes, {} tangents",
+        model.mesh.vertex_count(),
+        model.mesh.triangle_count(),
+        model.mesh.submeshes.len(),
+        model.mesh.tangents.len(),
+    );
+    println!("Bounds           : {:?}", model.mesh.bounds());
+    println!("Materials ({}):", model.materials.len());
+    for mat in &model.materials {
+        println!(
+            "  [{}] {:<28} inferred_part={:?}",
+            mat.index, mat.name, mat.part
+        );
     }
     Ok(())
 }

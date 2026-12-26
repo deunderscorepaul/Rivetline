@@ -26,12 +26,17 @@ Built by composing the open-source **Craft App Suite** ([`storytold/texturecraft
   - Freehand 3D/2D PBR brushes (Albedo, Roughness, Metallic, Tank Camo Mask) with **`X = 0` Mirror Symmetry** for wings and turrets.
   - Built-in procedural camouflage generators (*Splinter*, *3-Tone Woodland*, *Ambush Hinterhalt*, *Winter Whitewash*, *Digital Tactical*).
   - **Factory Panel-Line & Rivet Preservation:** Keep stock Dagor `_n` rivets and seams intact while repainting color, gloss, and metallic finishes.
-- **Cross-Machine Mac + Windows Workflow (`.wtveh` Portable Vehicle Packs):**
+- **Cross-Machine Mac + Windows Workflow (`.wtveh`, `.glb`, `.gltf`, `.obj`):**
   - Extract any vehicle's assembled 3D mesh, skeleton, and stock `_c`/`_n` textures from a Windows War Thunder install into a single portable `.wtveh` pack via CLI, then design skins in full 3D on macOS (or any machine without War Thunder installed).
-  - Open any WT Live skin folder immediately in 2D UV + 3D preview mode even without a `.wtveh` pack.
+  - **Import external `.glb`, `.gltf`, and `.obj` 3D models** (e.g., exported from War Thunder CDK AssetViewer, `wt-asset-explorer`, or Blender) with automatic multi-material binding and MikkTSpace tangents.
+  - Open any WT Live skin folder immediately in 2D UV + 3D preview mode even without a 3D model attached.
+- **3D Frustum Decal Projection, Smart Weathering & Undo/Redo:**
+  - True **3D world-space frustum decal projection** across curved armor/fuselage UV seams with depth & angle culling, `X = 0` mirroring, and automatic tank-camo blocking under decals.
+  - Parallel **Mesh Map Baker** (Ambient Occlusion, Curvature, World Height, Up-Normal) driving non-destructive **Smart Weathering** layers (*Bare-Metal Edge Chipping*, *Crevice Grime (AO)*, *Lower-Hull Mud & Dust*, *Top Dust / Frost*) and **Tri-Planar 3D Seam-Free Camouflage**.
+  - Full stroke-grouped **Undo / Redo** (`Cmd/Ctrl+Z`, `Cmd/Ctrl+Shift+Z`).
 - **War Thunder–Ready Exports:**
-  - **Quick Export (`TGA32`)** for sub-second in-hangar `Alt+F9` hot-reload iteration.
-  - **Publish Export (`DXT5` / `BC3` DDS + Mipmaps)** plus validated multi-variant `.blk` files.
+  - **Quick Export (`TGA32`)** & one-key **Quick Re-Export (`Cmd/Ctrl+E`)** for sub-second in-hangar `Alt+F9` hot-reload iteration.
+  - **Publish Export (`DXT5` / `BC3` DDS + Mipmaps)** plus one-click **WT Live `.zip` Bundle** packaging with multi-variant `.blk` files.
 
 ---
 
@@ -140,6 +145,9 @@ cargo run -p wt-skincraft-cli -- pack-normal \
 
 # Inspect a portable .wtveh pack and test auto-binding against a skin folder
 cargo run -p wt-skincraft-cli -- inspect-vehicle saab_jas39c.wtveh --bind-skin /path/to/skin
+
+# Inspect an external .glb, .gltf, or .obj 3D model
+cargo run -p wt-skincraft-cli -- inspect-mesh /path/to/vehicle.glb
 ```
 
 ---
@@ -151,6 +159,8 @@ cargo run -p wt-skincraft-cli -- inspect-vehicle saab_jas39c.wtveh --bind-skin /
 | `1` – `7` | Solo Channel Inspector (`1` Final PBR, `2` Albedo, `3` Tank Camo Mask, `4` Roughness, `5` Metallic, `6` Normals, `7` UV Grid) |
 | `V` / `B` | Switch between **Orbit** and **3D/2D PBR Brush** tools |
 | `F` | Frame camera to active vehicle mesh |
+| `Cmd/Ctrl + Z` / `Shift + Z` | Undo / Redo stroke or layer edit |
+| `Cmd/Ctrl + E` | Quick Re-Export TGA/BLK to last `UserSkins` folder (for `Alt+F9` hangar reload) |
 | `Left Drag` | Orbit camera (in Orbit tool) or paint 3D/2D brush stroke (in Brush tool) |
 | `Right Drag` | Orbit camera anytime (even while Brush or Decal tool is active) |
 | `Middle Drag` / `Scroll` | Pan / Zoom 3D viewport |
@@ -160,10 +170,11 @@ cargo run -p wt-skincraft-cli -- inspect-vehicle saab_jas39c.wtveh --bind-skin /
 ## Roadmap
 
 - [x] **Phase 0–1:** Lossless `.blk` AST & multi-variant validator, DXT5/BC3/TGA codec, verified Dagor PBR transcoder, `wt-unpack` bridge & portable `.wtveh` CLI packer.
-- [x] **Phase 2:** Native `wgpu` 30 Dagor PBR + Live Tank Camo Compositor viewport, `eframe`/`craft-libs` studio UI, 3D/2D split view, PBR brushes with `X=0` symmetry, decals, procedural camo, `.wtskin` project files, and `UserSkins` export.
-- [ ] **Phase 3:** Full Undo/Redo history stack (`Cmd/Ctrl+Z`), true 3D frustum decal projection across multi-part UV seams (hull → turret), and `texturecraft-paint` stroke projection integration.
-- [ ] **Phase 4:** `texturecraft-bake` AO & Curvature mesh bakers for automatic edge-wear bare-metal chipping, panel-line grime, and lower-hull mud/dust masks.
-- [ ] **Phase 5:** Damage state (`_c_dmg` / `_n_dmg`) auto-generation, one-click `UserSkins` hot-reload sync, and WT Live `.zip` publish bundles.
+- [x] **Phase 2:** Native `wgpu` 30 Dagor PBR + Live Tank Camo Compositor viewport, `eframe`/`craft-libs` studio UI, 3D/2D split view, PBR brushes with `X=0` symmetry, decals, procedural camo, `.wtskin` project files, `.glb`/`.gltf`/`.obj` 3D model import, and `UserSkins` export.
+- [x] **Phase 3:** Stroke-grouped Undo/Redo history (`Cmd/Ctrl+Z`), true 3D frustum decal projection across curved surfaces & UV seams (with `X=0` mirroring), and seamless tri-planar 3D camouflage.
+- [x] **Phase 4:** Parallel AO, Curvature, World Height & Up-Normal mesh map baker powering automatic bare-metal edge chipping, crevice grime, lower-hull mud & dust, and top dust/frost weathering.
+- [x] **Phase 5 (Packaging):** One-click `UserSkins` quick re-export (`Cmd/Ctrl+E`) and validated WT Live `.zip` publish bundles.
+- [ ] **Phase 6 (v2):** Damage state (`_c_dmg` / `_n_dmg`) auto-generation, intact/damaged viewport toggle, and external editor live file-watch round-trip.
 
 ---
 

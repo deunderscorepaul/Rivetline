@@ -9,6 +9,9 @@
 //! - On any machine (including macOS without a WT install): call [`VehiclePack::load`] to
 //!   hydrate the full 3D mesh, material slot bindings, and stock factory `_c` / `_n` textures.
 
+pub mod external;
+pub use external::{ExternalMaterial, ExternalModel, load_external_mesh};
+
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Cursor, Read, Write};

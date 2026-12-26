@@ -51,6 +51,7 @@ rayon = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga", "webp", "bmp"] }
 image_dds = { version = "0.7", features = ["ddsfile", "image", "encode"] }
 ddsfile = "0.5"
+gltf = { version = "1.4", default-features = false, features = ["import", "utils", "names"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 eframe = { version = "0.37", default-features = false, features = ["default_fonts", "wgpu", "accesskit", "persistence"] }
 egui = "0.37"

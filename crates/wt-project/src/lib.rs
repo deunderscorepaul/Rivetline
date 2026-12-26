@@ -2,6 +2,9 @@
 //! (Factory Base, Paint, 3D/2D Decal Projection, Procedural Camo), 3D raycast painting with
 //! X=0 symmetry, multi-variant `.blk` management, and `.wtskin` / `UserSkins/` export.
 
+pub mod bake;
+pub use bake::{BakedMeshMaps, bake_slot_mesh_maps};
+
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Cursor, Read, Write};
@@ -19,7 +22,7 @@ use wt_blk::{
 };
 use wt_dagor_pbr::{blend_rnm_normals, pack_dagor_normal, unpack_dagor_normal};
 use wt_dds::{ExportOptions, RgbaTexture, read_texture, write_texture};
-use wt_model_bridge::VehiclePack;
+use wt_model_bridge::{VehiclePack, load_external_mesh};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
@@ -119,6 +122,46 @@ impl CamoPreset {
     }
 }
 
+/// Smart weathering presets driven by baked vehicle mesh maps (AO, Curvature, Height, Up-Normal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WeatheringKind {
+    /// Curvature-driven bare-metal chipping along armor & leading edges (Metallic -> bare steel, low Roughness).
+    EdgeMetalChipping,
+    /// Ambient-occlusion crevice grime, oil streaks, and recessed panel dirt.
+    PanelCreviceGrime,
+    /// Lower-hull & fender mud/dust accumulation driven by world height & surface normal.
+    LowerHullMud,
+    /// Top-facing dust, frost, or faded sun-bleached patina driven by upward world normal.
+    TopDustSnow,
+}
+
+impl WeatheringKind {
+    pub const ALL: [Self; 4] = [
+        Self::EdgeMetalChipping,
+        Self::PanelCreviceGrime,
+        Self::LowerHullMud,
+        Self::TopDustSnow,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::EdgeMetalChipping => "Bare-Metal Edge Chipping",
+            Self::PanelCreviceGrime => "Crevice Grime (AO)",
+            Self::LowerHullMud => "Lower-Hull Mud & Dust",
+            Self::TopDustSnow => "Top Dust / Frost",
+        }
+    }
+
+    pub fn default_color(self) -> [u8; 3] {
+        match self {
+            Self::EdgeMetalChipping => [175, 178, 182],
+            Self::PanelCreviceGrime => [34, 30, 26],
+            Self::LowerHullMud => [96, 76, 54],
+            Self::TopDustSnow => [210, 206, 196],
+        }
+    }
+}
+
 /// A non-destructive layer inside a [`TextureSlot`].
 #[derive(Debug, Clone)]
 pub enum SkinLayerKind {
@@ -133,7 +176,7 @@ pub enum SkinLayerKind {
         /// Optional per-pixel tank camo passthrough override (value, strength).
         camo_mask_ca: Vec<u8>,
     },
-    /// Non-destructive projected image/decal sticker (itasha art, roundels, bort numbers, emblems).
+    /// Non-destructive 2D UV-space image/decal sticker (fast UV editing).
     Decal {
         source_name: String,
         image: RgbaTexture,
@@ -149,11 +192,46 @@ pub enum SkinLayerKind {
         override_roughness: Option<u8>,
         override_metallic: Option<u8>,
     },
-    /// Procedural camouflage fill layer.
+    /// True 3D world-space frustum decal projection across UV seams & curved armor/wings.
+    ProjectedDecal3D {
+        source_name: String,
+        image: RgbaTexture,
+        /// World-space anchor point on the vehicle surface.
+        origin: [f32; 3],
+        /// Outward projection surface normal.
+        normal: [f32; 3],
+        /// Orthonormal tangent axes on the decal plane.
+        right: [f32; 3],
+        up: [f32; 3],
+        /// Physical width & height in world units (meters on extracted WT vehicles).
+        size_m: [f32; 2],
+        /// Projection depth tolerance along `normal` (prevents bleed onto opposite wing/hull).
+        depth_m: f32,
+        /// Maximum angle between surface normal and projection normal (degrees).
+        angle_cutoff_deg: f32,
+        /// In-plane rotation (degrees).
+        rotation_deg: f32,
+        /// Simultaneously mirror projection across `X = 0` (left & right fuselage/turret sides).
+        mirror_x: bool,
+        /// Automatically set tank `_c` alpha to `0` (block camo) wherever decal alpha > 0.
+        block_tank_camo: bool,
+        override_roughness: Option<u8>,
+        override_metallic: Option<u8>,
+    },
+    /// Procedural camouflage fill layer (2D UV or seamless 3D world-space tri-planar).
     ProceduralCamo {
         preset: CamoPreset,
         scale: f32,
         seed: u32,
+        block_tank_camo: bool,
+        triplanar_3d: bool,
+    },
+    /// Mesh-map-driven smart weathering layer (AO / Curvature / Height / Up-Normal).
+    SmartWeathering {
+        kind: WeatheringKind,
+        intensity: f32,
+        threshold: f32,
+        color: [u8; 3],
         block_tank_camo: bool,
     },
 }
@@ -207,6 +285,44 @@ impl SkinLayer {
         }
     }
 
+    pub fn new_projected_decal_3d(
+        name: impl Into<String>,
+        source_name: impl Into<String>,
+        image: RgbaTexture,
+        origin: Vec3,
+        normal: Vec3,
+        size_scale: f32,
+        mirror_x: bool,
+    ) -> Self {
+        let n = normal.normalize_or(Vec3::Y);
+        let ref_up = if n.y.abs() < 0.92 { Vec3::Y } else { Vec3::Z };
+        let right = ref_up.cross(n).normalize_or(Vec3::X);
+        let up = n.cross(right).normalize_or(Vec3::Y);
+        let aspect = (image.width as f32 / image.height.max(1) as f32).clamp(0.1, 10.0);
+        let h = size_scale.max(0.05);
+        Self {
+            name: name.into(),
+            visible: true,
+            opacity: 1.0,
+            kind: SkinLayerKind::ProjectedDecal3D {
+                source_name: source_name.into(),
+                image,
+                origin: origin.to_array(),
+                normal: n.to_array(),
+                right: right.to_array(),
+                up: up.to_array(),
+                size_m: [h * aspect, h],
+                depth_m: (h * 0.75).max(0.15),
+                angle_cutoff_deg: 72.0,
+                rotation_deg: 0.0,
+                mirror_x,
+                block_tank_camo: true,
+                override_roughness: None,
+                override_metallic: None,
+            },
+        }
+    }
+
     pub fn new_procedural_camo(preset: CamoPreset) -> Self {
         Self {
             name: format!("Camo: {}", preset.label()),
@@ -217,6 +333,22 @@ impl SkinLayer {
                 scale: 6.0,
                 seed: 42,
                 block_tank_camo: true,
+                triplanar_3d: false,
+            },
+        }
+    }
+
+    pub fn new_smart_weathering(kind: WeatheringKind) -> Self {
+        Self {
+            name: format!("Weathering: {}", kind.label()),
+            visible: true,
+            opacity: 0.85,
+            kind: SkinLayerKind::SmartWeathering {
+                kind,
+                intensity: 0.8,
+                threshold: 0.55,
+                color: kind.default_color(),
+                block_tank_camo: kind == WeatheringKind::LowerHullMud,
             },
         }
     }
@@ -248,6 +380,9 @@ pub struct TextureSlot {
     // Non-destructive authoring stack
     pub layers: Vec<SkinLayer>,
     pub active_layer: Option<usize>,
+
+    /// Optional baked AO / Curvature / Height / WorldPos maps for 3D projection & smart weathering.
+    pub baked_maps: Option<BakedMeshMaps>,
 
     // Flattened GPU-ready buffers
     pub composited_albedo_rgba: Vec<u8>,
@@ -321,6 +456,7 @@ impl TextureSlot {
             base_normal_gl_rgb,
             layers: vec![SkinLayer::new_paint("Paint Layer 1", width, height)],
             active_layer: Some(0),
+            baked_maps: None,
             composited_albedo_rgba: vec![0u8; px * 4],
             composited_mr_rgba: vec![0u8; px * 4],
             composited_normal_gl_rgba: vec![0u8; px * 4],
@@ -461,23 +597,148 @@ impl TextureSlot {
                         }
                     }
                 }
+                SkinLayerKind::ProjectedDecal3D {
+                    image,
+                    origin,
+                    normal,
+                    right,
+                    up,
+                    size_m,
+                    depth_m,
+                    angle_cutoff_deg,
+                    rotation_deg,
+                    mirror_x,
+                    block_tank_camo,
+                    override_roughness,
+                    override_metallic,
+                    ..
+                } => {
+                    let Some(maps) = self.baked_maps.as_ref() else {
+                        continue;
+                    };
+                    let orig = Vec3::from_array(*origin);
+                    let nrm = Vec3::from_array(*normal).normalize_or(Vec3::Y);
+                    let r_axis = Vec3::from_array(*right).normalize_or(Vec3::X);
+                    let u_axis = Vec3::from_array(*up).normalize_or(Vec3::Y);
+                    let sx = size_m[0].max(0.01);
+                    let sy = size_m[1].max(0.01);
+                    let depth = (*depth_m).max(0.02);
+                    let min_dot = angle_cutoff_deg.clamp(5.0, 90.0).to_radians().cos();
+                    let (sin_r, cos_r) = (-rotation_deg.to_radians()).sin_cos();
+                    let iw = image.width as f32;
+                    let ih = image.height as f32;
+                    let mirror = *mirror_x;
+                    let block = *block_tank_camo;
+                    let ov_r = *override_roughness;
+                    let ov_m = *override_metallic;
+
+                    albedo
+                        .par_chunks_exact_mut(4)
+                        .zip(roughness.par_iter_mut())
+                        .zip(metallic.par_iter_mut())
+                        .enumerate()
+                        .for_each(|(i, ((dst_c, dst_r), dst_m))| {
+                            let u = ((i % w) as f32 + 0.5) / w as f32;
+                            let v = ((i / w) as f32 + 0.5) / h as f32;
+                            let Some((mut wp, mut wn)) = maps.sample_world(u, v) else {
+                                return;
+                            };
+
+                            let eval_side = |p: Vec3, n: Vec3| -> Option<[u8; 4]> {
+                                if n.dot(nrm) < min_dot {
+                                    return None;
+                                }
+                                let rel = p - orig;
+                                let dz = rel.dot(nrm);
+                                if dz.abs() > depth {
+                                    return None;
+                                }
+                                let dx = rel.dot(r_axis);
+                                let dy = rel.dot(u_axis);
+                                let lx = (dx * cos_r - dy * sin_r) / sx + 0.5;
+                                let ly = -(dx * sin_r + dy * cos_r) / sy + 0.5;
+                                if !(0.0..1.0).contains(&lx) || !(0.0..1.0).contains(&ly) {
+                                    return None;
+                                }
+                                Some(sample_bilinear_rgba(image, lx * iw - 0.5, ly * ih - 0.5))
+                            };
+
+                            let mut hit = eval_side(wp, wn);
+                            if hit.is_none() && mirror {
+                                wp.x = -wp.x;
+                                wn.x = -wn.x;
+                                hit = eval_side(wp, wn);
+                            }
+
+                            let Some(sample) = hit else { return };
+                            let a = (f32::from(sample[3]) / 255.0) * op;
+                            if a <= 0.001 {
+                                return;
+                            }
+                            for k in 0..3 {
+                                let bg = f32::from(dst_c[k]);
+                                let fg = f32::from(sample[k]);
+                                dst_c[k] = (bg + (fg - bg) * a).round() as u8;
+                            }
+                            if block {
+                                let bg = f32::from(dst_c[3]);
+                                dst_c[3] = (bg * (1.0 - a)).round() as u8;
+                            }
+                            if let Some(r) = ov_r {
+                                let bg = f32::from(*dst_r);
+                                *dst_r = (bg + (f32::from(r) - bg) * a).round() as u8;
+                            }
+                            if let Some(m) = ov_m {
+                                let bg = f32::from(*dst_m);
+                                *dst_m = (bg + (f32::from(m) - bg) * a).round() as u8;
+                            }
+                        });
+                }
                 SkinLayerKind::ProceduralCamo {
                     preset,
                     scale,
                     seed,
                     block_tank_camo,
+                    triplanar_3d,
                 } => {
                     let scale = (*scale).max(0.5);
                     let seed = *seed;
                     let preset = *preset;
                     let block = *block_tank_camo;
+                    let maps_opt = if *triplanar_3d {
+                        self.baked_maps.as_ref()
+                    } else {
+                        None
+                    };
                     albedo
                         .par_chunks_exact_mut(4)
                         .enumerate()
                         .for_each(|(i, dst)| {
-                            let x = (i % w) as f32 / w as f32;
-                            let y = (i / w) as f32 / h as f32;
-                            let rgb = eval_camo_preset(preset, x * scale, y * scale, seed);
+                            let u = (i % w) as f32 / w as f32;
+                            let v = (i / w) as f32 / h as f32;
+                            let rgb = if let Some(maps) = maps_opt {
+                                if let Some((wp, wn)) = maps.sample_world(u, v) {
+                                    // Tri-planar projection using dominant world normal axis -> zero UV seams!
+                                    let an = wn.abs();
+                                    let (tx, ty) = if an.y >= an.x && an.y >= an.z {
+                                        (wp.x, wp.z)
+                                    } else if an.x >= an.z {
+                                        (wp.z, wp.y)
+                                    } else {
+                                        (wp.x, wp.y)
+                                    };
+                                    eval_camo_preset(
+                                        preset,
+                                        tx * scale * 0.35,
+                                        ty * scale * 0.35,
+                                        seed,
+                                    )
+                                } else {
+                                    eval_camo_preset(preset, u * scale, v * scale, seed)
+                                }
+                            } else {
+                                eval_camo_preset(preset, u * scale, v * scale, seed)
+                            };
                             for k in 0..3 {
                                 let bg = f32::from(dst[k]);
                                 let fg = f32::from(rgb[k]);
@@ -486,6 +747,96 @@ impl TextureSlot {
                             if block {
                                 let bg = f32::from(dst[3]);
                                 dst[3] = (bg * (1.0 - op)).round() as u8;
+                            }
+                        });
+                }
+                SkinLayerKind::SmartWeathering {
+                    kind,
+                    intensity,
+                    threshold,
+                    color,
+                    block_tank_camo,
+                } => {
+                    let Some(maps) = self.baked_maps.as_ref() else {
+                        continue;
+                    };
+                    let kind = *kind;
+                    let intensity = intensity.clamp(0.0, 2.0);
+                    let threshold = threshold.clamp(0.05, 0.95);
+                    let col = *color;
+                    let block = *block_tank_camo;
+
+                    albedo
+                        .par_chunks_exact_mut(4)
+                        .zip(roughness.par_iter_mut())
+                        .zip(metallic.par_iter_mut())
+                        .enumerate()
+                        .for_each(|(i, ((dst_c, dst_r), dst_m))| {
+                            let u = ((i % w) as f32 + 0.5) / w as f32;
+                            let v = ((i / w) as f32 + 0.5) / h as f32;
+                            let (ao, curv, height_n, up_n) = maps.sample_maps(u, v);
+                            let breakup = fbm(u * 24.0, v * 24.0, 777);
+
+                            let mask = match kind {
+                                WeatheringKind::EdgeMetalChipping => {
+                                    // High convex curvature + noise breakup -> chipped bare steel edges
+                                    let edge = ((curv - threshold) / (1.0 - threshold).max(0.05))
+                                        .clamp(0.0, 1.0);
+                                    ((edge * (0.45 + breakup * 0.9)) * intensity).clamp(0.0, 1.0)
+                                }
+                                WeatheringKind::PanelCreviceGrime => {
+                                    // Low AO (crevices / recessed corners) -> dark grime
+                                    let occ = (1.0 - ao - (1.0 - threshold) * 0.5)
+                                        / (1.0 - (1.0 - threshold) * 0.5).max(0.05);
+                                    (occ.clamp(0.0, 1.0) * (0.6 + breakup * 0.6) * intensity)
+                                        .clamp(0.0, 1.0)
+                                }
+                                WeatheringKind::LowerHullMud => {
+                                    // Low world height (tracks/lower glacis) + organic noise splatter
+                                    let low = ((threshold - height_n) / threshold.max(0.05))
+                                        .clamp(0.0, 1.0);
+                                    let splatter = if breakup > 0.38 { 1.0 } else { breakup * 1.8 };
+                                    (low * splatter * intensity).clamp(0.0, 1.0)
+                                }
+                                WeatheringKind::TopDustSnow => {
+                                    // Upward-facing horizontal armor & wing decks
+                                    let top = ((up_n - threshold * 0.6)
+                                        / (1.0 - threshold * 0.6).max(0.05))
+                                    .clamp(0.0, 1.0);
+                                    (top * (0.5 + breakup * 0.7) * intensity).clamp(0.0, 1.0)
+                                }
+                            };
+
+                            let a = (mask * op).clamp(0.0, 1.0);
+                            if a <= 0.002 {
+                                return;
+                            }
+                            for k in 0..3 {
+                                let bg = f32::from(dst_c[k]);
+                                let fg = f32::from(col[k]);
+                                dst_c[k] = (bg + (fg - bg) * a).round() as u8;
+                            }
+                            if block {
+                                let bg = f32::from(dst_c[3]);
+                                dst_c[3] = (bg * (1.0 - a)).round() as u8;
+                            }
+                            match kind {
+                                WeatheringKind::EdgeMetalChipping => {
+                                    // Chipped steel is metallic & semi-gloss
+                                    let bg_m = f32::from(*dst_m);
+                                    *dst_m = (bg_m + (235.0 - bg_m) * a).round() as u8;
+                                    let bg_r = f32::from(*dst_r);
+                                    *dst_r = (bg_r + (75.0 - bg_r) * a).round() as u8;
+                                }
+                                WeatheringKind::LowerHullMud
+                                | WeatheringKind::PanelCreviceGrime
+                                | WeatheringKind::TopDustSnow => {
+                                    // Dirt/mud/dust makes paint matte & non-metallic
+                                    let bg_r = f32::from(*dst_r);
+                                    *dst_r = (bg_r + (242.0 - bg_r) * a).round() as u8;
+                                    let bg_m = f32::from(*dst_m);
+                                    *dst_m = (bg_m * (1.0 - a)).round() as u8;
+                                }
                             }
                         });
                 }
@@ -672,12 +1023,23 @@ pub struct VariantTarget {
     pub mappings: Vec<TextureMapping>,
 }
 
+const MAX_UNDO_HISTORY: usize = 20;
+
+#[derive(Debug, Clone)]
+struct UndoEntry {
+    slot_index: usize,
+    layers: Vec<SkinLayer>,
+    active_layer: Option<usize>,
+}
+
 /// Complete War Thunder Skin Studio project.
 pub struct SkinProject {
     pub title: String,
     pub source_dir: Option<PathBuf>,
     pub vehicle_kind: SkinVehicleKind,
     pub vehicle_pack: Option<VehiclePack>,
+    /// Display name of the attached 3D vehicle mesh (from `.wtveh`, `.glb`, `.gltf`, or `.obj`).
+    pub mesh_label: Option<String>,
     pub mesh: Mesh,
     pub bvh: Bvh,
     /// Maps each `mesh.materials[i]` index to an index in `self.slots`.
@@ -690,6 +1052,8 @@ pub struct SkinProject {
     pub camo_preview: TankCamoPreviewParams,
     /// Monotonically incremented whenever the 3D mesh changes (triggers GPU mesh buffer rebuild).
     pub mesh_revision: u64,
+    undo_stack: Vec<UndoEntry>,
+    redo_stack: Vec<UndoEntry>,
 }
 
 impl SkinProject {
@@ -714,6 +1078,7 @@ impl SkinProject {
             source_dir: None,
             vehicle_kind: SkinVehicleKind::Aircraft,
             vehicle_pack: None,
+            mesh_label: None,
             mesh,
             bvh,
             material_to_slot: vec![Some(0); mat_count],
@@ -726,6 +1091,8 @@ impl SkinProject {
                 ..Default::default()
             },
             mesh_revision: 1,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
         }
     }
 
@@ -845,6 +1212,7 @@ impl SkinProject {
             source_dir: Some(dir.to_path_buf()),
             vehicle_kind: folder.vehicle_kind,
             vehicle_pack: None,
+            mesh_label: None,
             mesh,
             bvh,
             material_to_slot: vec![Some(active_slot); mat_count],
@@ -857,6 +1225,8 @@ impl SkinProject {
                 ..Default::default()
             },
             mesh_revision: 1,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
         })
     }
 
@@ -932,9 +1302,172 @@ impl SkinProject {
 
         self.mesh = tc_mesh;
         self.bvh = bvh;
+        self.mesh_label = Some(pack.manifest.model_name.clone());
         self.vehicle_pack = Some(pack);
+        for slot in &mut self.slots {
+            slot.baked_maps = None;
+        }
         self.mesh_revision = self.mesh_revision.wrapping_add(1);
         Ok(())
+    }
+
+    /// Import an external 3D model (`.glb`, `.gltf`, or `.obj`) and auto-bind its materials to
+    /// existing skin slots (or create default slots if none are loaded yet).
+    pub fn attach_external_mesh(&mut self, path: &Path) -> Result<()> {
+        let model = load_external_mesh(path)?;
+        let bvh = Bvh::new(&model.mesh);
+
+        if self.source_dir.is_none() && self.variants.is_empty() && self.slots.len() <= 1 {
+            self.title = model.name.clone();
+            self.vehicle_kind = model.vehicle_kind;
+            self.camo_preview.enabled = self.vehicle_kind == SkinVehicleKind::Tank;
+        }
+
+        let mut mat_to_slot = vec![None; model.materials.len().max(1)];
+        for mat in &model.materials {
+            let mat_l = mat.name.to_ascii_lowercase();
+            let matched = self
+                .slots
+                .iter()
+                .position(|s| s.role == TextureRole::AlbedoColor && s.part == mat.part)
+                .or_else(|| {
+                    self.slots.iter().position(|s| {
+                        s.color_filename.as_deref().is_some_and(|f| {
+                            let stem = Path::new(f)
+                                .file_stem()
+                                .and_then(|x| x.to_str())
+                                .unwrap_or("")
+                                .to_ascii_lowercase();
+                            !stem.is_empty() && (mat_l.contains(&stem) || stem.contains(&mat_l))
+                        })
+                    })
+                })
+                .or(Some(self.active_slot));
+            mat_to_slot[mat.index] = matched;
+        }
+
+        self.material_to_slot = mat_to_slot;
+        self.mesh = model.mesh;
+        self.bvh = bvh;
+        self.vehicle_pack = None;
+        self.mesh_label = Some(model.name);
+        for slot in &mut self.slots {
+            slot.baked_maps = None;
+        }
+        self.mesh_revision = self.mesh_revision.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Record an undo checkpoint for the given slot before a destructive/authoring edit.
+    pub fn push_undo_for_slot(&mut self, slot_index: usize) {
+        let Some(slot) = self.slots.get(slot_index) else {
+            return;
+        };
+        self.undo_stack.push(UndoEntry {
+            slot_index,
+            layers: slot.layers.clone(),
+            active_layer: slot.active_layer,
+        });
+        if self.undo_stack.len() > MAX_UNDO_HISTORY {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(entry) = self.undo_stack.pop() else {
+            return false;
+        };
+        let Some(slot) = self.slots.get_mut(entry.slot_index) else {
+            return false;
+        };
+        self.redo_stack.push(UndoEntry {
+            slot_index: entry.slot_index,
+            layers: std::mem::replace(&mut slot.layers, entry.layers),
+            active_layer: std::mem::replace(&mut slot.active_layer, entry.active_layer),
+        });
+        slot.recomposite();
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(entry) = self.redo_stack.pop() else {
+            return false;
+        };
+        let Some(slot) = self.slots.get_mut(entry.slot_index) else {
+            return false;
+        };
+        self.undo_stack.push(UndoEntry {
+            slot_index: entry.slot_index,
+            layers: std::mem::replace(&mut slot.layers, entry.layers),
+            active_layer: std::mem::replace(&mut slot.active_layer, entry.active_layer),
+        });
+        slot.recomposite();
+        true
+    }
+
+    /// Bake AO, Curvature, World Height, Up-Normal, and World-Space Position/Normal caches for every
+    /// TextureSlot referenced by the active 3D mesh.
+    pub fn bake_all_slot_maps(&mut self, max_dim: u32, ao_rays: u32) -> usize {
+        let mut baked_count = 0usize;
+        for slot_idx in 0..self.slots.len() {
+            let mats: Vec<usize> = self
+                .material_to_slot
+                .iter()
+                .enumerate()
+                .filter_map(|(m, &s)| (s == Some(slot_idx)).then_some(m))
+                .collect();
+            if mats.is_empty() {
+                continue;
+            }
+            let (sw, sh) = (self.slots[slot_idx].width, self.slots[slot_idx].height);
+            let maps = bake_slot_mesh_maps(&self.mesh, &self.bvh, &mats, sw, sh, max_dim, ao_rays);
+            self.slots[slot_idx].baked_maps = Some(maps);
+            self.slots[slot_idx].recomposite();
+            baked_count += 1;
+        }
+        baked_count
+    }
+
+    /// Project a decal in true 3D world space at the raycast hit point across UV seams & curved surfaces.
+    /// Automatically bakes surface position/normal maps if not yet cached.
+    pub fn project_decal_3d(
+        &mut self,
+        ray: Ray,
+        name: &str,
+        image: RgbaTexture,
+        mirror_x: bool,
+    ) -> Option<usize> {
+        let (slot_idx, pos, nrm, _) = self.pick_3d(ray)?;
+        if self.slots.get(slot_idx)?.baked_maps.is_none() {
+            self.bake_all_slot_maps(512, 8);
+        }
+        self.push_undo_for_slot(slot_idx);
+        let (lo, hi) = self.mesh.bounds();
+        let default_size = ((hi - lo).length() * 0.22).max(0.15);
+        let layer = SkinLayer::new_projected_decal_3d(
+            format!("3D Decal: {name}"),
+            name,
+            image,
+            pos,
+            nrm,
+            default_size,
+            mirror_x,
+        );
+        let slot = self.slots.get_mut(slot_idx)?;
+        slot.layers.push(layer);
+        slot.active_layer = Some(slot.layers.len() - 1);
+        slot.recomposite();
+        self.active_slot = slot_idx;
+        Some(slot_idx)
     }
 
     /// Raycast into the 3D mesh and return `(slot_index, world_pos, world_normal, uv)`.
@@ -1068,6 +1601,35 @@ impl SkinProject {
         Ok(written)
     }
 
+    /// Export all modified textures + multi-variant `.blk` files into a ready-to-upload WT Live `.zip` bundle.
+    pub fn export_wt_live_zip(&self, out_zip: &Path, options: ExportOptions) -> Result<usize> {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("wt_skincraft_publish_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let files = self.export_to_userskins(&tmp_dir, options)?;
+
+        if let Some(parent) = out_zip.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let file = File::create(out_zip)?;
+        let mut zip = ZipWriter::new(BufWriter::new(file));
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let root_folder = self.title.replace(['/', '\\', ':'], "_");
+
+        for f in &files {
+            if let Some(fname) = f.file_name().and_then(|s| s.to_str()) {
+                let bytes = fs::read(f)?;
+                zip.start_file(format!("{root_folder}/{fname}"), opts)?;
+                zip.write_all(&bytes)?;
+            }
+        }
+        zip.finish()?;
+        let _ = fs::remove_dir_all(&tmp_dir);
+        Ok(files.len())
+    }
+
     /// Save the project to a portable `.wtskin` ZIP archive.
     pub fn save_wtskin(&self, path: &Path) -> Result<()> {
         #[derive(Serialize)]
@@ -1195,6 +1757,7 @@ impl SkinProject {
             source_dir: None,
             vehicle_kind: meta.vehicle_kind,
             vehicle_pack: None,
+            mesh_label: None,
             mesh,
             bvh,
             material_to_slot: vec![Some(active_slot); mat_count],
@@ -1204,6 +1767,8 @@ impl SkinProject {
             variants: meta.variants,
             camo_preview: meta.camo_preview,
             mesh_revision: 1,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
         })
     }
 }
@@ -1402,5 +1967,39 @@ mod tests {
         assert_eq!(reloaded.slots.len(), 1);
         assert_eq!(reloaded.slots[0].width, proj.slots[0].width);
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn bake_mesh_maps_weathering_3d_decal_and_undo_redo() {
+        let mut proj = SkinProject::empty_preview();
+        let baked = proj.bake_all_slot_maps(64, 4);
+        assert_eq!(baked, 1);
+        assert!(proj.slots[0].baked_maps.is_some());
+
+        let base_layers = proj.slots[0].layers.len();
+        proj.push_undo_for_slot(0);
+        proj.slots[0].layers.push(SkinLayer::new_smart_weathering(
+            WeatheringKind::EdgeMetalChipping,
+        ));
+        proj.slots[0].layers.push(SkinLayer::new_smart_weathering(
+            WeatheringKind::LowerHullMud,
+        ));
+        let decal_img = RgbaTexture::new(4, 4, vec![255; 4 * 4 * 4]).expect("decal");
+        proj.slots[0].layers.push(SkinLayer::new_projected_decal_3d(
+            "3D Star",
+            "star.png",
+            decal_img,
+            Vec3::new(0.0, 0.5, 1.0),
+            Vec3::Z,
+            0.5,
+            true,
+        ));
+        proj.slots[0].recomposite();
+        assert_eq!(proj.slots[0].layers.len(), base_layers + 3);
+
+        assert!(proj.undo());
+        assert_eq!(proj.slots[0].layers.len(), base_layers);
+        assert!(proj.redo());
+        assert_eq!(proj.slots[0].layers.len(), base_layers + 3);
     }
 }
