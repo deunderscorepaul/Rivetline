@@ -194,6 +194,8 @@ pub enum SkinLayerKind {
     },
     /// True 3D world-space frustum decal projection across UV seams & curved armor/wings.
     ProjectedDecal3D {
+        /// Optional shared group ID linking this decal across multiple vehicle parts (e.g., hull + turret).
+        group_id: Option<u64>,
         source_name: String,
         image: RgbaTexture,
         /// World-space anchor point on the vehicle surface.
@@ -293,6 +295,7 @@ impl SkinLayer {
         normal: Vec3,
         size_scale: f32,
         mirror_x: bool,
+        group_id: Option<u64>,
     ) -> Self {
         let n = normal.normalize_or(Vec3::Y);
         let ref_up = if n.y.abs() < 0.92 { Vec3::Y } else { Vec3::Z };
@@ -305,6 +308,7 @@ impl SkinLayer {
             visible: true,
             opacity: 1.0,
             kind: SkinLayerKind::ProjectedDecal3D {
+                group_id,
                 source_name: source_name.into(),
                 image,
                 origin: origin.to_array(),
@@ -1052,6 +1056,7 @@ pub struct SkinProject {
     pub camo_preview: TankCamoPreviewParams,
     /// Monotonically incremented whenever the 3D mesh changes (triggers GPU mesh buffer rebuild).
     pub mesh_revision: u64,
+    next_decal_group_id: u64,
     undo_stack: Vec<UndoEntry>,
     redo_stack: Vec<UndoEntry>,
 }
@@ -1091,6 +1096,7 @@ impl SkinProject {
                 ..Default::default()
             },
             mesh_revision: 1,
+            next_decal_group_id: 1,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
@@ -1225,6 +1231,7 @@ impl SkinProject {
                 ..Default::default()
             },
             mesh_revision: 1,
+            next_decal_group_id: 1,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         })
@@ -1438,36 +1445,226 @@ impl SkinProject {
     }
 
     /// Project a decal in true 3D world space at the raycast hit point across UV seams & curved surfaces.
-    /// Automatically bakes surface position/normal maps if not yet cached.
+    ///
+    /// When `span_all_parts` is `true`, creates a linked cross-part decal group across every painted
+    /// vehicle part bound to the 3D mesh (e.g. tank hull + turret + gun) so one artwork flows seamlessly
+    /// across part boundaries and updates in lockstep when resized or rotated.
     pub fn project_decal_3d(
         &mut self,
         ray: Ray,
         name: &str,
         image: RgbaTexture,
         mirror_x: bool,
-    ) -> Option<usize> {
-        let (slot_idx, pos, nrm, _) = self.pick_3d(ray)?;
-        if self.slots.get(slot_idx)?.baked_maps.is_none() {
+        span_all_parts: bool,
+    ) -> Option<Vec<usize>> {
+        let (hit_slot, pos, nrm, _) = self.pick_3d(ray)?;
+
+        // Collect target slots: either just the clicked part, or every bound painted vehicle part
+        let target_slots: Vec<usize> = if span_all_parts {
+            let mut set = std::collections::BTreeSet::new();
+            set.insert(hit_slot);
+            for slot_idx in self.material_to_slot.iter().flatten().copied() {
+                if self
+                    .slots
+                    .get(slot_idx)
+                    .is_some_and(|s| s.role == TextureRole::AlbedoColor)
+                {
+                    set.insert(slot_idx);
+                }
+            }
+            set.into_iter().collect()
+        } else {
+            vec![hit_slot]
+        };
+
+        let any_missing_bake = target_slots
+            .iter()
+            .any(|&idx| self.slots.get(idx).is_some_and(|s| s.baked_maps.is_none()));
+        if any_missing_bake {
             self.bake_all_slot_maps(512, 8);
         }
-        self.push_undo_for_slot(slot_idx);
+
+        let group_id = if target_slots.len() > 1 {
+            let id = self.next_decal_group_id;
+            self.next_decal_group_id = self.next_decal_group_id.wrapping_add(1).max(1);
+            Some(id)
+        } else {
+            None
+        };
+
         let (lo, hi) = self.mesh.bounds();
         let default_size = ((hi - lo).length() * 0.22).max(0.15);
-        let layer = SkinLayer::new_projected_decal_3d(
-            format!("3D Decal: {name}"),
-            name,
-            image,
-            pos,
-            nrm,
-            default_size,
+
+        for &slot_idx in &target_slots {
+            self.push_undo_for_slot(slot_idx);
+            let layer = SkinLayer::new_projected_decal_3d(
+                if group_id.is_some() {
+                    format!("3D Decal (Linked): {name}")
+                } else {
+                    format!("3D Decal: {name}")
+                },
+                name,
+                image.clone(),
+                pos,
+                nrm,
+                default_size,
+                mirror_x,
+                group_id,
+            );
+            if let Some(slot) = self.slots.get_mut(slot_idx) {
+                slot.layers.push(layer);
+                slot.active_layer = Some(slot.layers.len() - 1);
+                slot.recomposite();
+            }
+        }
+        self.active_slot = hit_slot;
+        Some(target_slots)
+    }
+
+    /// Propagate edits on a linked cross-part `ProjectedDecal3D` layer to all sibling slots sharing
+    /// the same `group_id` so multi-part decals stay perfectly aligned.
+    pub fn sync_linked_decal_group(&mut self, source_slot_idx: usize, source_layer_idx: usize) {
+        let Some(src_layer) = self
+            .slots
+            .get(source_slot_idx)
+            .and_then(|s| s.layers.get(source_layer_idx))
+        else {
+            return;
+        };
+        let SkinLayerKind::ProjectedDecal3D {
+            group_id: Some(gid),
+            size_m,
+            depth_m,
+            angle_cutoff_deg,
+            rotation_deg,
             mirror_x,
-        );
-        let slot = self.slots.get_mut(slot_idx)?;
-        slot.layers.push(layer);
-        slot.active_layer = Some(slot.layers.len() - 1);
-        slot.recomposite();
-        self.active_slot = slot_idx;
-        Some(slot_idx)
+            block_tank_camo,
+            override_roughness,
+            override_metallic,
+            ..
+        } = &src_layer.kind
+        else {
+            return;
+        };
+
+        let gid = *gid;
+        let visible = src_layer.visible;
+        let opacity = src_layer.opacity;
+        let size_m = *size_m;
+        let depth_m = *depth_m;
+        let angle_cutoff_deg = *angle_cutoff_deg;
+        let rotation_deg = *rotation_deg;
+        let mirror_x = *mirror_x;
+        let block_tank_camo = *block_tank_camo;
+        let override_roughness = *override_roughness;
+        let override_metallic = *override_metallic;
+
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            if idx == source_slot_idx {
+                continue;
+            }
+            let mut changed = false;
+            for layer in &mut slot.layers {
+                if let SkinLayerKind::ProjectedDecal3D {
+                    group_id: Some(other_gid),
+                    size_m: o_size,
+                    depth_m: o_depth,
+                    angle_cutoff_deg: o_angle,
+                    rotation_deg: o_rot,
+                    mirror_x: o_mirror,
+                    block_tank_camo: o_block,
+                    override_roughness: o_r,
+                    override_metallic: o_m,
+                    ..
+                } = &mut layer.kind
+                {
+                    if *other_gid == gid {
+                        layer.visible = visible;
+                        layer.opacity = opacity;
+                        *o_size = size_m;
+                        *o_depth = depth_m;
+                        *o_angle = angle_cutoff_deg;
+                        *o_rot = rotation_deg;
+                        *o_mirror = mirror_x;
+                        *o_block = block_tank_camo;
+                        *o_r = override_roughness;
+                        *o_m = override_metallic;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                slot.recomposite();
+            }
+        }
+    }
+
+    /// Remove a layer from `slot_idx`; if it belongs to a linked cross-part 3D decal group, also
+    /// remove its linked siblings across other vehicle parts.
+    pub fn remove_layer_at(&mut self, slot_idx: usize, layer_idx: usize) {
+        let linked_gid = self
+            .slots
+            .get(slot_idx)
+            .and_then(|s| s.layers.get(layer_idx))
+            .and_then(|l| match &l.kind {
+                SkinLayerKind::ProjectedDecal3D { group_id, .. } => *group_id,
+                _ => None,
+            });
+
+        self.push_undo_for_slot(slot_idx);
+        if let Some(slot) = self.slots.get_mut(slot_idx) {
+            if layer_idx < slot.layers.len() {
+                slot.layers.remove(layer_idx);
+                slot.active_layer = slot.layers.len().checked_sub(1);
+                slot.recomposite();
+            }
+        }
+
+        if let Some(gid) = linked_gid {
+            for (idx, slot) in self.slots.iter_mut().enumerate() {
+                if idx == slot_idx {
+                    continue;
+                }
+                let before = slot.layers.len();
+                slot.layers.retain(|l| {
+                    !matches!(
+                        &l.kind,
+                        SkinLayerKind::ProjectedDecal3D {
+                            group_id: Some(other),
+                            ..
+                        } if *other == gid
+                    )
+                });
+                if slot.layers.len() != before {
+                    slot.active_layer = slot.layers.len().checked_sub(1);
+                    slot.recomposite();
+                }
+            }
+        }
+    }
+
+    /// Manually rebind a 3D mesh material index to a `TextureSlot` (essential for `.glb`/`.obj`
+    /// models whose material names don't match War Thunder's `.blk` naming conventions).
+    pub fn rebind_material_slot(&mut self, material_idx: usize, target_slot: Option<usize>) {
+        if material_idx >= self.material_to_slot.len() {
+            self.material_to_slot.resize(material_idx + 1, None);
+        }
+        let prev = self.material_to_slot[material_idx];
+        if prev == target_slot {
+            return;
+        }
+        self.material_to_slot[material_idx] = target_slot;
+        if let Some(old_s) = prev {
+            if let Some(s) = self.slots.get_mut(old_s) {
+                s.baked_maps = None;
+            }
+        }
+        if let Some(new_s) = target_slot {
+            if let Some(s) = self.slots.get_mut(new_s) {
+                s.baked_maps = None;
+            }
+        }
+        self.mesh_revision = self.mesh_revision.wrapping_add(1);
     }
 
     /// Raycast into the 3D mesh and return `(slot_index, world_pos, world_normal, uv)`.
@@ -1767,6 +1964,7 @@ impl SkinProject {
             variants: meta.variants,
             camo_preview: meta.camo_preview,
             mesh_revision: 1,
+            next_decal_group_id: 1,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         })

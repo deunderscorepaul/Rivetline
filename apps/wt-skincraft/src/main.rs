@@ -54,6 +54,8 @@ struct WtSkinCraftApp {
     /// Use true 3D frustum projection when clicking the 3D viewport with the Decal tool.
     decal_project_3d: bool,
     decal_mirror_x: bool,
+    /// Project 3D decals across all bound vehicle parts (e.g. hull + turret + gun) in lockstep.
+    decal_span_all_parts: bool,
     /// Last `UserSkins` folder exported to (enables one-click `Cmd/Ctrl+E` quick re-export).
     last_export_dir: Option<PathBuf>,
     /// Cached egui 2D preview texture for the active slot `(slot_idx, revision, view_mode, handle)`.
@@ -143,6 +145,7 @@ impl WtSkinCraftApp {
             pending_decal: None,
             decal_project_3d: true,
             decal_mirror_x: false,
+            decal_span_all_parts: true,
             last_export_dir: None,
             uv_preview_cache: None,
             new_variant_id: String::new(),
@@ -632,6 +635,58 @@ impl WtSkinCraftApp {
                         }
                     }
 
+                    // Manual Material -> Slot binder (handy for external .glb/.obj models!)
+                    if self.project.mesh_label.is_some() && !self.project.mesh.materials.is_empty()
+                    {
+                        ui.add_space(4.0);
+                        let mat_names: Vec<String> = self.project.mesh.materials.clone();
+                        let slot_labels: Vec<String> =
+                            self.project.slots.iter().map(|s| s.label.clone()).collect();
+                        let mut rebinds: Vec<(usize, Option<usize>)> = Vec::new();
+
+                        ui.collapsing(
+                            format!("Mesh Material Binding ({})", mat_names.len()),
+                            |ui| {
+                                for (mat_idx, mat_name) in mat_names.iter().enumerate() {
+                                    let current = self
+                                        .project
+                                        .material_to_slot
+                                        .get(mat_idx)
+                                        .copied()
+                                        .flatten();
+                                    let current_label = current
+                                        .and_then(|s| slot_labels.get(s))
+                                        .map(String::as_str)
+                                        .unwrap_or("(Unbound)");
+                                    ui.horizontal(|ui| {
+                                        ui.label(format!("[{mat_idx}] {mat_name}"));
+                                    });
+                                    let mut next = current;
+                                    egui::ComboBox::from_id_salt(("mat_bind", mat_idx))
+                                        .width(220.0)
+                                        .selected_text(current_label)
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut next, None, "(Unbound)");
+                                            for (s_idx, s_label) in slot_labels.iter().enumerate() {
+                                                ui.selectable_value(
+                                                    &mut next,
+                                                    Some(s_idx),
+                                                    s_label,
+                                                );
+                                            }
+                                        });
+                                    if next != current {
+                                        rebinds.push((mat_idx, next));
+                                    }
+                                }
+                            },
+                        );
+                        for (mat_idx, target) in rebinds {
+                            self.project.rebind_material_slot(mat_idx, target);
+                            self.status_line = format!("Rebound mesh material [{mat_idx}]");
+                        }
+                    }
+
                     ui.separator();
                     ui.heading("Tools");
                     ui.horizontal(|ui| {
@@ -697,6 +752,10 @@ impl WtSkinCraftApp {
                             );
                             if self.decal_project_3d {
                                 ui.checkbox(&mut self.decal_mirror_x, "Mirror Across X = 0");
+                                ui.checkbox(
+                                    &mut self.decal_span_all_parts,
+                                    "Span All Vehicle Parts (Hull+Turret)",
+                                );
                             }
                             if ui.button("Load Decal Image (PNG/WEBP/TGA)...").clicked() {
                                 if let Some(path) = rfd::FileDialog::new()
@@ -813,7 +872,10 @@ impl WtSkinCraftApp {
                     ui.separator();
                     // 2. Non-destructive Layer Stack for Active Slot
                     ui.heading("Layers");
-                    if let Some(slot) = self.project.slots.get_mut(self.project.active_slot) {
+                    let active_slot = self.project.active_slot;
+                    let mut remove_idx: Option<usize> = None;
+                    let mut sync_layer_idx: Option<usize> = None;
+                    if let Some(slot) = self.project.slots.get_mut(active_slot) {
                         ui.horizontal(|ui| {
                             if ui.button("+ Paint Layer").clicked() {
                                 let name = format!("Paint Layer {}", slot.layers.len() + 1);
@@ -827,12 +889,12 @@ impl WtSkinCraftApp {
                         });
 
                         let mut dirty = false;
-                        let mut remove_idx = None;
                         for idx in (0..slot.layers.len()).rev() {
                             let is_active = slot.active_layer == Some(idx);
                             ui.horizontal(|ui| {
                                 if ui.checkbox(&mut slot.layers[idx].visible, "").changed() {
                                     dirty = true;
+                                    sync_layer_idx = Some(idx);
                                 }
                                 if ui
                                     .selectable_label(is_active, &slot.layers[idx].name)
@@ -845,16 +907,12 @@ impl WtSkinCraftApp {
                                 }
                             });
                         }
-                        if let Some(idx) = remove_idx {
-                            slot.layers.remove(idx);
-                            slot.active_layer = slot.layers.len().checked_sub(1);
-                            dirty = true;
-                        }
 
                         if let Some(active_idx) = slot.active_layer {
                             if let Some(layer) = slot.layers.get_mut(active_idx) {
                                 ui.separator();
                                 ui.label(egui::RichText::new(&layer.name).strong());
+                                let mut edited_active = false;
                                 if ui
                                     .add(
                                         egui::Slider::new(&mut layer.opacity, 0.0..=1.0)
@@ -863,6 +921,7 @@ impl WtSkinCraftApp {
                                     .changed()
                                 {
                                     dirty = true;
+                                    edited_active = true;
                                 }
                                 match &mut layer.kind {
                                     SkinLayerKind::Decal {
@@ -918,43 +977,48 @@ impl WtSkinCraftApp {
                                         block_tank_camo,
                                         ..
                                     } => {
-                                        dirty |= ui
+                                        let mut ch = false;
+                                        ch |= ui
                                             .add(
                                                 egui::Slider::new(&mut size_m[0], 0.05..=6.0)
                                                     .text("Size W"),
                                             )
                                             .changed();
-                                        dirty |= ui
+                                        ch |= ui
                                             .add(
                                                 egui::Slider::new(&mut size_m[1], 0.05..=6.0)
                                                     .text("Size H"),
                                             )
                                             .changed();
-                                        dirty |= ui
+                                        ch |= ui
                                             .add(
                                                 egui::Slider::new(depth_m, 0.05..=3.0)
                                                     .text("Depth"),
                                             )
                                             .changed();
-                                        dirty |= ui
+                                        ch |= ui
                                             .add(
                                                 egui::Slider::new(angle_cutoff_deg, 15.0..=90.0)
                                                     .text("Angle °"),
                                             )
                                             .changed();
-                                        dirty |= ui
+                                        ch |= ui
                                             .add(
                                                 egui::Slider::new(rotation_deg, -180.0..=180.0)
                                                     .text("Rot °"),
                                             )
                                             .changed();
-                                        dirty |= ui.checkbox(mirror_x, "Mirror X = 0").changed();
-                                        dirty |= ui
+                                        ch |= ui.checkbox(mirror_x, "Mirror X = 0").changed();
+                                        ch |= ui
                                             .checkbox(
                                                 block_tank_camo,
                                                 "Block Tank Camo Under Decal",
                                             )
                                             .changed();
+                                        if ch {
+                                            dirty = true;
+                                            edited_active = true;
+                                        }
                                     }
                                     SkinLayerKind::ProceduralCamo {
                                         scale,
@@ -1002,12 +1066,21 @@ impl WtSkinCraftApp {
                                     }
                                     SkinLayerKind::Paint { .. } => {}
                                 }
+                                if edited_active {
+                                    sync_layer_idx = Some(active_idx);
+                                }
                             }
                         }
 
                         if dirty {
                             slot.recomposite();
                         }
+                    }
+                    if let Some(layer_idx) = sync_layer_idx {
+                        self.project.sync_linked_decal_group(active_slot, layer_idx);
+                    }
+                    if let Some(idx) = remove_idx {
+                        self.project.remove_layer_at(active_slot, idx);
                     }
 
                     ui.separator();
@@ -1130,13 +1203,17 @@ impl WtSkinCraftApp {
                         let name = decal.name.clone();
                         let img = decal.image.clone();
                         if self.decal_project_3d {
-                            if self
-                                .project
-                                .project_decal_3d(ray, &name, img, self.decal_mirror_x)
-                                .is_some()
-                            {
-                                self.status_line =
-                                    format!("Projected 3D frustum decal `{name}` onto vehicle!");
+                            if let Some(slots) = self.project.project_decal_3d(
+                                ray,
+                                &name,
+                                img,
+                                self.decal_mirror_x,
+                                self.decal_span_all_parts,
+                            ) {
+                                self.status_line = format!(
+                                    "Projected 3D decal `{name}` across {} vehicle part(s)!",
+                                    slots.len()
+                                );
                             }
                         } else if let Some((slot_idx, _, _, uv)) = self.project.pick_3d(ray) {
                             self.project.push_undo_for_slot(slot_idx);
