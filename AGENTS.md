@@ -11,15 +11,15 @@ cargo build --release -p wt-skincraft-cli
 # Start the MCP stdio server (also configured in .mcp.json)
 ./target/release/wt-skincraft-cli mcp
 
-# List all 22 MCP tools
+# List all 25 MCP tools
 ./target/release/wt-skincraft-cli tools
 ```
 
 ### Typical Agent Skin-Editing Loop
 1. `project_open_skin` (or `project_open_wtskin` / `project_new_preview`)
-2. `mesh_attach_vehicle` (`.wtveh`, `.glb`, `.gltf`, or `.obj`) and `mesh_rebind_material` if needed
-3. `mesh_bake_maps` (for AO/Curvature/Height smart weathering and 3D frustum decal projection)
-4. Edit with `camo_add_procedural`, `decal_project_3d`, `decal_stamp_uv`, `paint_uv_stroke`, `paint_3d_ray`, `weathering_add_smart`, `layer_set_props`, `blk_add_variant`, `project_undo`/`project_redo`
+2. `mesh_attach_vehicle` (`.wtveh`, `.glb`, `.gltf`, or `.obj`), `mesh_raycast` to probe clean surface coordinates, and `mesh_rebind_material` if needed
+3. `mesh_bake_maps` (for AO/Curvature/Height smart weathering and 3D frustum decal/text projection)
+4. Edit with `camo_add_procedural`, `decal_project_3d`, `decal_stamp_uv`, `text_project_3d`, `text_stamp_uv`, `paint_uv_stroke`, `paint_3d_ray`, `weathering_add_smart`, `layer_set_props`, `blk_add_variant`, `project_undo`/`project_redo`
 5. Visually inspect your own work via `slot_render_preview_png` (albedo, `camo_mask`, `roughness`, `metallic`, `normal_gl`)
 6. Export with `export_userskins` (`tga32` for `Alt+F9` reload or `dds_bc3` with mipmaps) or `export_wt_live_zip`
 

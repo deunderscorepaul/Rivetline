@@ -70,8 +70,27 @@ struct PendingDecal {
 
 struct StartupOptions {
     capture_dir: Option<PathBuf>,
+    capture_shot: Option<PathBuf>,
+    camera_yaw_deg: Option<f32>,
+    camera_pitch_deg: Option<f32>,
+    camera_zoom: Option<f32>,
+    view_mode: Option<ViewMode>,
+    tool: Option<ActiveTool>,
     skin_dir: Option<PathBuf>,
     vehicle_path: Option<PathBuf>,
+}
+
+struct SingleShotCaptureState {
+    out_path: PathBuf,
+    camera_yaw_deg: Option<f32>,
+    camera_pitch_deg: Option<f32>,
+    camera_zoom: Option<f32>,
+    view_mode: Option<ViewMode>,
+    tool: Option<ActiveTool>,
+    configured: bool,
+    frames_after_load: u32,
+    pending_writes: Arc<AtomicUsize>,
+    in_flight: bool,
 }
 
 struct DemoCaptureState {
@@ -135,6 +154,7 @@ struct WtSkinCraftApp {
     /// macOS "Application Not Responding" hangs on large or iCloud-offloaded `dataless` files).
     pending_project_load: Option<(String, mpsc::Receiver<Result<SkinProject, String>>)>,
     demo_capture: Option<DemoCaptureState>,
+    single_shot_capture: Option<SingleShotCaptureState>,
 }
 
 impl WtSkinCraftApp {
@@ -174,6 +194,19 @@ impl WtSkinCraftApp {
             out_dir,
             step: 0,
             frames_in_step: 0,
+            pending_writes: Arc::new(AtomicUsize::new(0)),
+            in_flight: false,
+        });
+
+        let single_shot_capture = startup.capture_shot.map(|out_path| SingleShotCaptureState {
+            out_path,
+            camera_yaw_deg: startup.camera_yaw_deg,
+            camera_pitch_deg: startup.camera_pitch_deg,
+            camera_zoom: startup.camera_zoom,
+            view_mode: startup.view_mode,
+            tool: startup.tool,
+            configured: false,
+            frames_after_load: 0,
             pending_writes: Arc::new(AtomicUsize::new(0)),
             in_flight: false,
         });
@@ -259,6 +292,7 @@ impl WtSkinCraftApp {
             status_line,
             pending_project_load,
             demo_capture,
+            single_shot_capture,
         }
     }
 
@@ -3032,6 +3066,66 @@ impl eframe::App for WtSkinCraftApp {
 
 impl WtSkinCraftApp {
     fn tick_demo_capture(&mut self, ctx: &egui::Context) {
+        if let Some(cap) = self.single_shot_capture.as_mut() {
+            if self.pending_project_load.is_some() {
+                ctx.request_repaint();
+                return;
+            }
+            if !cap.configured {
+                cap.configured = true;
+                if let Some(mode) = cap.view_mode {
+                    self.view_mode = mode;
+                    self.uv_preview_cache = None;
+                }
+                if let Some(tool) = cap.tool {
+                    self.active_tool = tool;
+                }
+                if cap.camera_yaw_deg.is_some() || cap.camera_pitch_deg.is_some() {
+                    let yaw = cap.camera_yaw_deg.unwrap_or(40.0).to_radians();
+                    let pitch = cap.camera_pitch_deg.unwrap_or(24.0).to_radians();
+                    self.camera.set_angles(yaw, pitch);
+                }
+                if let Some(z) = cap.camera_zoom {
+                    self.camera.zoom(z);
+                }
+            }
+            if cap.in_flight {
+                if cap.pending_writes.load(Ordering::SeqCst) == 0 {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                } else {
+                    ctx.request_repaint();
+                }
+                return;
+            }
+            cap.frames_after_load += 1;
+            if cap.frames_after_load >= 10 {
+                cap.in_flight = true;
+                if let Some(parent) = cap.out_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let out_path = cap.out_path.clone();
+                let pending = Arc::clone(&cap.pending_writes);
+                pending.fetch_add(1, Ordering::SeqCst);
+                let ctx_clone = ctx.clone();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
+                    egui::ScreenshotCallback::new(move |img| {
+                        let [w, h] = img.size;
+                        let mut raw = Vec::with_capacity(w * h * 4);
+                        for px in &img.pixels {
+                            raw.extend_from_slice(&px.to_srgba_unmultiplied());
+                        }
+                        if let Some(rgba) = RgbaImage::from_raw(w as u32, h as u32, raw) {
+                            let _ = rgba.save_with_format(&out_path, ImageFormat::Png);
+                        }
+                        pending.fetch_sub(1, Ordering::SeqCst);
+                        ctx_clone.request_repaint();
+                    }),
+                ));
+            }
+            ctx.request_repaint();
+            return;
+        }
+
         let Some(cap) = self.demo_capture.as_mut() else {
             return;
         };
@@ -3292,6 +3386,12 @@ fn generate_original_roundel_decal(size: u32) -> RgbaTexture {
 fn main() -> eframe::Result<()> {
     let mut startup = StartupOptions {
         capture_dir: None,
+        capture_shot: None,
+        camera_yaw_deg: None,
+        camera_pitch_deg: None,
+        camera_zoom: None,
+        view_mode: None,
+        tool: None,
         skin_dir: None,
         vehicle_path: None,
     };
@@ -3301,6 +3401,50 @@ fn main() -> eframe::Result<()> {
             && let Some(dir) = args.next()
         {
             startup.capture_dir = Some(PathBuf::from(dir));
+        } else if arg == "--capture-screenshot"
+            && let Some(path) = args.next()
+        {
+            startup.capture_shot = Some(PathBuf::from(path));
+        } else if arg == "--camera-yaw"
+            && let Some(val) = args.next()
+        {
+            startup.camera_yaw_deg = val.parse::<f32>().ok();
+        } else if arg == "--camera-pitch"
+            && let Some(val) = args.next()
+        {
+            startup.camera_pitch_deg = val.parse::<f32>().ok();
+        } else if arg == "--camera-zoom"
+            && let Some(val) = args.next()
+        {
+            startup.camera_zoom = val.parse::<f32>().ok();
+        } else if arg == "--view-mode"
+            && let Some(val) = args.next()
+        {
+            startup.view_mode = match val.to_ascii_lowercase().as_str() {
+                "pbr" | "final" => Some(ViewMode::FinalPbr),
+                "albedo" => Some(ViewMode::Albedo),
+                "mask" | "camo" => Some(ViewMode::CamoMask),
+                "rough" | "roughness" => Some(ViewMode::Roughness),
+                "metal" | "metallic" => Some(ViewMode::Metallic),
+                "normal" | "normals" => Some(ViewMode::Normals),
+                "uv" => Some(ViewMode::UvChecker),
+                _ => None,
+            };
+        } else if arg == "--tool"
+            && let Some(val) = args.next()
+        {
+            startup.tool = match val.to_ascii_lowercase().as_str() {
+                "orbit" => Some(ActiveTool::Orbit),
+                "brush" => Some(ActiveTool::Brush),
+                "erase" | "eraser" => Some(ActiveTool::Eraser),
+                "fill" => Some(ActiveTool::PaintBucket),
+                "pick" => Some(ActiveTool::ColorPicker),
+                "line" => Some(ActiveTool::Line),
+                "shape" => Some(ActiveTool::Shape),
+                "decal" => Some(ActiveTool::DecalStamp),
+                "text" => Some(ActiveTool::Text),
+                _ => None,
+            };
         } else if arg == "--skin"
             && let Some(dir) = args.next()
         {
