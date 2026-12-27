@@ -9,7 +9,12 @@
 //! - On any machine (including macOS without a WT install): call [`VehiclePack::load`] to
 //!   hydrate the full 3D mesh, material slot bindings, and stock factory `_c` / `_n` textures.
 
+pub mod catalog;
 pub mod external;
+pub use catalog::{
+    VehicleCatalogEntry, VehicleCategory, VehicleCountry, VehiclePreview, build_vehicle_catalog,
+    infer_country_from_name, parse_steam_library_vdf, parse_units_csv, render_vehicle_preview,
+};
 pub use external::{ExternalMaterial, ExternalModel, load_external_mesh};
 
 use std::collections::BTreeMap;
@@ -21,6 +26,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, anyhow};
 use glam::{Vec2, Vec3};
 use image::{ImageFormat, RgbaImage};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use texturecraft_geom::{Mesh as TcMesh, SubMesh as TcSubMesh};
 use wt_blk::{
@@ -44,22 +50,84 @@ pub struct DiscoveredVehicle {
     pub vehicle_kind: SkinVehicleKind,
 }
 
-/// Auto-detect common War Thunder installation directories on macOS and Windows.
+/// Auto-detect War Thunder installation directories on Windows and macOS.
+/// On Windows, queries Steam & Gaijin registry keys, parses `libraryfolders.vdf` (prioritizing
+/// War Thunder app ID `236390`), and scans all available drive letters.
 pub fn detect_war_thunder_dirs() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
 
     #[cfg(target_os = "windows")]
     {
-        for drive in ["C", "D", "E", "F"] {
-            candidates.push(PathBuf::from(format!(
-                "{drive}:\\Program Files (x86)\\Steam\\steamapps\\common\\War Thunder"
-            )));
-            candidates.push(PathBuf::from(format!(
-                "{drive}:\\SteamLibrary\\steamapps\\common\\War Thunder"
-            )));
-            candidates.push(PathBuf::from(format!("{drive}:\\Games\\War Thunder")));
-            candidates.push(PathBuf::from(format!("{drive}:\\WarThunder")));
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let query_reg = |key: &str, value: &str| -> Option<String> {
+            let output = std::process::Command::new("reg")
+                .args(["query", key, "/v", value])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let text = String::from_utf8_lossy(&output.stdout);
+            for line in text.lines() {
+                if let Some(idx) = line.find("REG_SZ") {
+                    let val = line[idx + 6..].trim();
+                    if !val.is_empty() {
+                        return Some(val.to_string());
+                    }
+                }
+            }
+            None
+        };
+
+        // 1. Check Gaijin launcher registry keys
+        for (key, val) in [
+            (r"HKCU\Software\Gaijin\WarThunder", "InstallLocation"),
+            (r"HKCU\Software\Gaijin\WarThunder", "Path"),
+            (
+                r"HKLM\SOFTWARE\WOW6432Node\Gaijin\WarThunder",
+                "InstallLocation",
+            ),
+        ] {
+            if let Some(p) = query_reg(key, val) {
+                candidates.push(PathBuf::from(p));
+            }
         }
+
+        // 2. Check Steam registry + libraryfolders.vdf (prioritizes app 236390)
+        for (key, val) in [
+            (r"HKCU\Software\Valve\Steam", "SteamPath"),
+            (r"HKLM\SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
+        ] {
+            if let Some(steam_root) = query_reg(key, val) {
+                let sroot = PathBuf::from(steam_root.replace('/', "\\"));
+                candidates.push(sroot.join(r"steamapps\common\War Thunder"));
+                let vdf_path = sroot.join(r"steamapps\libraryfolders.vdf");
+                if let Ok(vdf) = fs::read_to_string(&vdf_path) {
+                    for lib in catalog::parse_steam_library_vdf(&vdf) {
+                        candidates.push(lib.join(r"steamapps\common\War Thunder"));
+                    }
+                }
+            }
+        }
+
+        // 3. Scan every existing drive letter for standard Steam / Gaijin / Epic installs
+        for letter in b'A'..=b'Z' {
+            let d = letter as char;
+            let root = PathBuf::from(format!("{d}:\\"));
+            if !root.is_dir() {
+                continue;
+            }
+            candidates.push(root.join(r"Program Files (x86)\Steam\steamapps\common\War Thunder"));
+            candidates.push(root.join(r"Program Files\Steam\steamapps\common\War Thunder"));
+            candidates.push(root.join(r"SteamLibrary\steamapps\common\War Thunder"));
+            candidates.push(root.join(r"Games\War Thunder"));
+            candidates.push(root.join(r"WarThunder"));
+            candidates.push(root.join(r"Program Files\Epic Games\WarThunder"));
+        }
+
         if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
             candidates.push(PathBuf::from(local_app_data).join("WarThunder"));
         }
@@ -80,9 +148,18 @@ pub fn detect_war_thunder_dirs() -> Vec<PathBuf> {
         ));
     }
 
+    let mut seen = std::collections::HashSet::new();
     candidates
         .into_iter()
         .filter(|p| p.join("content").is_dir() || p.join("res").is_dir())
+        .filter(|p| {
+            let key = p
+                .to_string_lossy()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase();
+            seen.insert(key)
+        })
         .collect()
 }
 
@@ -101,50 +178,49 @@ pub fn discover_vehicles(game_dir: &Path, filter: Option<&str>) -> Result<Vec<Di
     grp_files.sort();
 
     let filter_lower = filter.map(str::to_ascii_lowercase);
-    let mut found = Vec::new();
-
-    for grp_path in grp_files {
-        // Focus on vehicle packs when scanning huge WT installs: skip scenery/fx/xray/logic packs.
-        // Real vehicle `.grp` archives live under subdirectories like `content/base/res/aircrafts/se_saab_j37.grp`
-        // and `content/base/res/tanks/germ_pzkpfw_viii_maus.grp`, so inspect the full normalized path.
-        let path_lower = grp_path
-            .to_string_lossy()
-            .replace('\\', "/")
-            .to_ascii_lowercase();
-        if !looks_like_vehicle_pack(&path_lower) {
-            continue;
-        }
-        let Ok(mapped) = vehicle::map(&grp_path) else {
-            continue;
-        };
-        let Ok(pack) = GrpPack::parse(&mapped) else {
-            continue;
-        };
-        let pack_kind = infer_kind_from_pack_name(&path_lower);
-
-        for res in &pack.resources {
-            if res.class_id != class_id::DYN_MODEL {
-                continue;
+    let mut found: Vec<DiscoveredVehicle> = grp_files
+        .par_iter()
+        .flat_map(|grp_path| {
+            let path_lower = grp_path
+                .to_string_lossy()
+                .replace('\\', "/")
+                .to_ascii_lowercase();
+            if !looks_like_vehicle_pack(&path_lower) {
+                return Vec::new();
             }
-            if res.name.ends_with("_dmg") || res.name.contains("_cockpit") {
-                continue;
-            }
-            if let Some(ref f) = filter_lower {
-                if !res.name.to_ascii_lowercase().contains(f) {
+            let Ok(mapped) = vehicle::map(grp_path) else {
+                return Vec::new();
+            };
+            let Ok(pack) = GrpPack::parse(&mapped) else {
+                return Vec::new();
+            };
+            let pack_kind = infer_kind_from_pack_name(&path_lower);
+            let mut local = Vec::new();
+            for res in &pack.resources {
+                if res.class_id != class_id::DYN_MODEL {
                     continue;
                 }
+                if res.name.ends_with("_dmg") || res.name.contains("_cockpit") {
+                    continue;
+                }
+                if let Some(ref f) = filter_lower
+                    && !res.name.to_ascii_lowercase().contains(f)
+                {
+                    continue;
+                }
+                let skel_name = format!("{}_skeleton", res.name);
+                if pack.find(&skel_name, class_id::GEOM_NODE_TREE).is_none() {
+                    continue;
+                }
+                local.push(DiscoveredVehicle {
+                    model_name: res.name.clone(),
+                    grp_path: grp_path.clone(),
+                    vehicle_kind: pack_kind,
+                });
             }
-            let skel_name = format!("{}_skeleton", res.name);
-            if pack.find(&skel_name, class_id::GEOM_NODE_TREE).is_none() {
-                continue;
-            }
-            found.push(DiscoveredVehicle {
-                model_name: res.name.clone(),
-                grp_path: grp_path.clone(),
-                vehicle_kind: pack_kind,
-            });
-        }
-    }
+            local
+        })
+        .collect();
 
     found.sort_by(|a, b| a.model_name.cmp(&b.model_name));
     found.dedup_by(|a, b| a.model_name == b.model_name);

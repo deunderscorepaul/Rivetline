@@ -1129,6 +1129,7 @@ impl AgentSession {
                     "color_filename": s.color_filename,
                     "normal_filename": s.normal_filename,
                     "preserve_factory_normals": s.preserve_factory_normals,
+                    "is_stock_accessory": s.is_stock_accessory,
                     "has_baked_maps": s.baked_maps.is_some(),
                     "layers": layers,
                 })

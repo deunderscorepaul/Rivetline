@@ -7684,6 +7684,7 @@ dependencies = [
  "glam 0.30.10",
  "gltf",
  "image",
+ "rayon",
  "serde",
  "serde_json",
  "texturecraft-geom",
@@ -7730,6 +7731,7 @@ dependencies = [
  "texturecraft-geom",
  "wt-blk",
  "wt-dds",
+ "wt-model-bridge",
  "wt-project",
  "wt-viewport",
 ]
@@ -7773,6 +7775,7 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "glam 0.30.10",
+ "rayon",
  "texturecraft-geom",
  "wgpu",
  "wt-project",

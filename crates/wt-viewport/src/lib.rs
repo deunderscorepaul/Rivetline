@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use bytemuck::{Pod, Zeroable};
 use egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor};
 use glam::{Mat4, Vec3};
+use rayon::prelude::*;
 use texturecraft_geom::{Mesh, OrbitCamera};
 use wgpu::util::DeviceExt;
 use wt_project::{SkinProject, TankCamoPreviewParams};
@@ -74,11 +75,24 @@ struct FrameUniforms {
 pub struct SlotUpload {
     pub slot_index: usize,
     pub revision: u64,
+    pub mr_revision: u64,
+    pub normal_revision: u64,
     pub width: u32,
     pub height: u32,
-    pub albedo_rgba: Arc<Vec<u8>>,
-    pub mr_rgba: Arc<Vec<u8>>,
-    pub normal_gl_rgba: Arc<Vec<u8>>,
+    /// When `Some([x0, y0, x1, y1])`, `albedo_rgba` / `mr_rgba` contain tightly packed sub-rect pixels.
+    pub partial_rect: Option<[u32; 4]>,
+    pub albedo_rgba: Option<Arc<Vec<u8>>>,
+    pub mr_rgba: Option<Arc<Vec<u8>>>,
+    pub normal_gl_rgba: Option<Arc<Vec<u8>>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SlotRevState {
+    rev: u64,
+    mr_rev: u64,
+    normal_rev: u64,
+    width: u32,
+    height: u32,
 }
 
 /// CPU-side snapshot of the mesh ready to upload if `mesh_revision` changed.
@@ -95,7 +109,7 @@ pub struct MeshUpload {
 #[derive(Default)]
 struct UploadedRevisions {
     mesh_rev: u64,
-    slot_revs: HashMap<usize, u64>,
+    slot_revs: HashMap<usize, SlotRevState>,
 }
 
 /// Frame parameters passed from the `egui` UI into `egui_wgpu::Callback`.
@@ -122,6 +136,8 @@ pub struct ViewportSyncState {
     uploaded: Arc<Mutex<UploadedRevisions>>,
 }
 
+type MipCache = (u32, u32, Vec<u8>);
+
 impl ViewportSyncState {
     pub fn invalidate_all(&mut self) {
         if let Ok(mut guard) = self.uploaded.lock() {
@@ -130,6 +146,7 @@ impl ViewportSyncState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn build_callback(
         &mut self,
         project: &SkinProject,
@@ -161,15 +178,76 @@ impl ViewportSyncState {
 
         let mut slot_uploads = Vec::new();
         for (idx, slot) in project.slots.iter().enumerate() {
-            if uploaded_slot_revs.get(&idx).copied() != Some(slot.revision) {
+            let prev = uploaded_slot_revs.get(&idx).copied();
+            if prev.is_some_and(|p| {
+                p.rev == slot.revision && p.width == slot.width && p.height == slot.height
+            }) {
+                continue;
+            }
+            let same_dims = prev.is_some_and(|p| p.width == slot.width && p.height == slot.height);
+            let partial_rect = if same_dims
+                && let Some(p) = prev
+                && let Some(dirty) = slot.dirty_rect_since(p.rev)
+            {
+                let ax0 = dirty.x0 & !31;
+                let ay0 = dirty.y0 & !31;
+                let ax1 = ((dirty.x1 + 31) & !31).min(slot.width);
+                let ay1 = ((dirty.y1 + 31) & !31).min(slot.height);
+                let sub_area =
+                    u64::from(ax1.saturating_sub(ax0)) * u64::from(ay1.saturating_sub(ay0));
+                let full_area = u64::from(slot.width) * u64::from(slot.height);
+                if sub_area > 0 && sub_area * 2 < full_area {
+                    Some([ax0, ay0, ax1, ay1])
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let need_mr = !same_dims || prev.is_none_or(|p| p.mr_rev != slot.mr_revision);
+            let need_normal =
+                !same_dims || prev.is_none_or(|p| p.normal_rev != slot.normal_revision);
+
+            if let Some(rect) = partial_rect {
+                let extract = |buf: &[u8]| -> Arc<Vec<u8>> {
+                    let sw = slot.width as usize;
+                    let x0 = rect[0] as usize;
+                    let y0 = rect[1] as usize;
+                    let rw = (rect[2] - rect[0]) as usize;
+                    let rh = (rect[3] - rect[1]) as usize;
+                    let mut sub = Vec::with_capacity(rw * rh * 4);
+                    for dy in 0..rh {
+                        let start = ((y0 + dy) * sw + x0) * 4;
+                        sub.extend_from_slice(&buf[start..start + rw * 4]);
+                    }
+                    Arc::new(sub)
+                };
                 slot_uploads.push(SlotUpload {
                     slot_index: idx,
                     revision: slot.revision,
+                    mr_revision: slot.mr_revision,
+                    normal_revision: slot.normal_revision,
                     width: slot.width,
                     height: slot.height,
-                    albedo_rgba: Arc::new(slot.composited_albedo_rgba.clone()),
-                    mr_rgba: Arc::new(slot.composited_mr_rgba.clone()),
-                    normal_gl_rgba: Arc::new(slot.composited_normal_gl_rgba.clone()),
+                    partial_rect: Some(rect),
+                    albedo_rgba: Some(extract(&slot.composited_albedo_rgba)),
+                    mr_rgba: need_mr.then(|| extract(&slot.composited_mr_rgba)),
+                    normal_gl_rgba: None,
+                });
+            } else {
+                slot_uploads.push(SlotUpload {
+                    slot_index: idx,
+                    revision: slot.revision,
+                    mr_revision: slot.mr_revision,
+                    normal_revision: slot.normal_revision,
+                    width: slot.width,
+                    height: slot.height,
+                    partial_rect: None,
+                    albedo_rgba: Some(Arc::new(slot.composited_albedo_rgba.clone())),
+                    mr_rgba: need_mr.then(|| Arc::new(slot.composited_mr_rgba.clone())),
+                    normal_gl_rgba: need_normal
+                        .then(|| Arc::new(slot.composited_normal_gl_rgba.clone())),
                 });
             }
         }
@@ -241,12 +319,19 @@ fn build_mesh_upload(
     }
 }
 
+const CACHED_MIP_LEVEL: u32 = 5;
+
 struct GpuSlotTextures {
-    _albedo: wgpu::Texture,
+    width: u32,
+    height: u32,
+    mip_level_count: u32,
+    albedo_tex: wgpu::Texture,
     albedo_view: wgpu::TextureView,
-    _mr: wgpu::Texture,
+    albedo_mip5: Option<(u32, u32, Vec<u8>)>,
+    mr_tex: wgpu::Texture,
     mr_view: wgpu::TextureView,
-    _normal: wgpu::Texture,
+    mr_mip5: Option<(u32, u32, Vec<u8>)>,
+    normal_tex: wgpu::Texture,
     normal_view: wgpu::TextureView,
 }
 
@@ -492,7 +577,7 @@ impl ViewportRenderer {
             &[128, 128, 255, 255],
         );
         // Built-in default olive-drab camo swatch when a tank skin doesn't ship one
-        let (default_camo_tex, default_camo_view) = upload_rgba_texture(
+        let (default_camo_tex, default_camo_view, _) = upload_rgba_texture(
             device,
             queue,
             "wt_default_camo",
@@ -593,59 +678,56 @@ fn generate_mip_level(src: &[u8], src_w: u32, src_h: u32) -> (u32, u32, Vec<u8>)
     let dst_w = (src_w / 2).max(1);
     let dst_h = (src_h / 2).max(1);
     let mut dst = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
-    for y in 0..dst_h {
-        let sy0 = (y * 2).min(src_h - 1) as usize;
-        let sy1 = (y * 2 + 1).min(src_h - 1) as usize;
-        for x in 0..dst_w {
-            let sx0 = (x * 2).min(src_w - 1) as usize;
-            let sx1 = (x * 2 + 1).min(src_w - 1) as usize;
-            let i00 = (sy0 * src_w as usize + sx0) * 4;
-            let i10 = (sy0 * src_w as usize + sx1) * 4;
-            let i01 = (sy1 * src_w as usize + sx0) * 4;
-            let i11 = (sy1 * src_w as usize + sx1) * 4;
-            let o = (y as usize * dst_w as usize + x as usize) * 4;
+    let sw = src_w as usize;
+    let dw = dst_w as usize;
+    let fill_row = |y: usize, row: &mut [u8]| {
+        let sy0 = (y * 2).min(src_h as usize - 1);
+        let sy1 = (y * 2 + 1).min(src_h as usize - 1);
+        for x in 0..dw {
+            let sx0 = (x * 2).min(sw - 1);
+            let sx1 = (x * 2 + 1).min(sw - 1);
+            let i00 = (sy0 * sw + sx0) * 4;
+            let i10 = (sy0 * sw + sx1) * 4;
+            let i01 = (sy1 * sw + sx0) * 4;
+            let i11 = (sy1 * sw + sx1) * 4;
+            let o = x * 4;
             for c in 0..4 {
                 let sum = u32::from(src[i00 + c])
                     + u32::from(src[i10 + c])
                     + u32::from(src[i01 + c])
                     + u32::from(src[i11 + c]);
-                dst[o + c] = ((sum + 2) / 4) as u8;
+                row[o + c] = ((sum + 2) / 4) as u8;
             }
+        }
+    };
+    if dw * dst_h as usize >= 16_384 {
+        dst.par_chunks_exact_mut(dw * 4)
+            .enumerate()
+            .for_each(|(y, row)| fill_row(y, row));
+    } else {
+        for (y, row) in dst.chunks_exact_mut(dw * 4).enumerate() {
+            fill_row(y, row);
         }
     }
     (dst_w, dst_h, dst)
 }
 
-fn upload_rgba_texture(
-    device: &wgpu::Device,
+fn write_texture_full_mips(
     queue: &wgpu::Queue,
-    label: &str,
-    width: u32,
-    height: u32,
+    tex: &wgpu::Texture,
+    base_w: u32,
+    base_h: u32,
+    mip_level_count: u32,
     rgba: &[u8],
-) -> (wgpu::Texture, wgpu::TextureView) {
-    let base_w = width.max(1);
-    let base_h = height.max(1);
-    let max_dim = base_w.max(base_h);
-    let mip_level_count = max_dim.ilog2() + 1;
+) -> Option<(u32, u32, Vec<u8>)> {
     let size = wgpu::Extent3d {
         width: base_w,
         height: base_h,
         depth_or_array_layers: 1,
     };
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(label),
-        size,
-        mip_level_count,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
-            texture: &tex,
+            texture: tex,
             mip_level: 0,
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
@@ -659,6 +741,7 @@ fn upload_rgba_texture(
         size,
     );
 
+    let mut mip5_cache = None;
     if mip_level_count > 1 && rgba.len() >= (base_w as usize) * (base_h as usize) * 4 {
         let mut cur_w = base_w;
         let mut cur_h = base_h;
@@ -667,7 +750,133 @@ fn upload_rgba_texture(
             let (mw, mh, ref mdata) = cur_data;
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
-                    texture: &tex,
+                    texture: tex,
+                    mip_level: level,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                mdata,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4 * mw),
+                    rows_per_image: Some(mh),
+                },
+                wgpu::Extent3d {
+                    width: mw,
+                    height: mh,
+                    depth_or_array_layers: 1,
+                },
+            );
+            if level == CACHED_MIP_LEVEL && mip_level_count > CACHED_MIP_LEVEL + 1 {
+                mip5_cache = Some((mw, mh, mdata.clone()));
+            }
+            cur_w = mw;
+            cur_h = mh;
+            if level + 1 < mip_level_count {
+                cur_data = generate_mip_level(mdata, cur_w, cur_h);
+            }
+        }
+    }
+    mip5_cache
+}
+
+fn update_rgba_texture_partial(
+    queue: &wgpu::Queue,
+    tex: &wgpu::Texture,
+    mip_level_count: u32,
+    mip5_cache: &mut Option<(u32, u32, Vec<u8>)>,
+    rect: [u32; 4],
+    sub_rgba: &[u8],
+) {
+    let [mut ox, mut oy, x1, y1] = rect;
+    let mut rw = x1.saturating_sub(ox);
+    let mut rh = y1.saturating_sub(oy);
+    if rw == 0 || rh == 0 || sub_rgba.len() < (rw as usize) * (rh as usize) * 4 {
+        return;
+    }
+
+    // Mip 0 sub-rect write
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d { x: ox, y: oy, z: 0 },
+            aspect: wgpu::TextureAspect::All,
+        },
+        sub_rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4 * rw),
+            rows_per_image: Some(rh),
+        },
+        wgpu::Extent3d {
+            width: rw,
+            height: rh,
+            depth_or_array_layers: 1,
+        },
+    );
+
+    let max_sub_mip = CACHED_MIP_LEVEL.min(mip_level_count.saturating_sub(1));
+    let mut cur_buf: Option<Vec<u8>> = None;
+    for level in 1..=max_sub_mip {
+        let src = cur_buf.as_deref().unwrap_or(sub_rgba);
+        let (nw, nh, next) = generate_mip_level(src, rw, rh);
+        ox /= 2;
+        oy /= 2;
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: level,
+                origin: wgpu::Origin3d { x: ox, y: oy, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &next,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * nw),
+                rows_per_image: Some(nh),
+            },
+            wgpu::Extent3d {
+                width: nw,
+                height: nh,
+                depth_or_array_layers: 1,
+            },
+        );
+        rw = nw;
+        rh = nh;
+        cur_buf = Some(next);
+    }
+
+    // Update cached mip 5 and regenerate tiny tail mips 6..N (< 0.05 ms)
+    if mip_level_count > CACHED_MIP_LEVEL + 1
+        && let Some((m5w, m5h, m5_data)) = mip5_cache.as_mut()
+        && let Some(sub_m5) = cur_buf.as_ref()
+    {
+        let dst_w = *m5w as usize;
+        let dst_h = *m5h as usize;
+        for dy in 0..(rh as usize) {
+            let ty = oy as usize + dy;
+            if ty >= dst_h {
+                break;
+            }
+            for dx in 0..(rw as usize) {
+                let tx = ox as usize + dx;
+                if tx >= dst_w {
+                    break;
+                }
+                let s = (dy * rw as usize + dx) * 4;
+                let d = (ty * dst_w + tx) * 4;
+                m5_data[d..d + 4].copy_from_slice(&sub_m5[s..s + 4]);
+            }
+        }
+        let mut cur_w = *m5w;
+        let mut cur_h = *m5h;
+        let mut cur = generate_mip_level(m5_data, cur_w, cur_h);
+        for level in (CACHED_MIP_LEVEL + 1)..mip_level_count {
+            let (mw, mh, ref mdata) = cur;
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: tex,
                     mip_level: level,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
@@ -687,13 +896,42 @@ fn upload_rgba_texture(
             cur_w = mw;
             cur_h = mh;
             if level + 1 < mip_level_count {
-                cur_data = generate_mip_level(mdata, cur_w, cur_h);
+                cur = generate_mip_level(mdata, cur_w, cur_h);
             }
         }
     }
+}
 
+fn upload_rgba_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> (wgpu::Texture, wgpu::TextureView, Option<MipCache>) {
+    let base_w = width.max(1);
+    let base_h = height.max(1);
+    let max_dim = base_w.max(base_h);
+    let mip_level_count = max_dim.ilog2() + 1;
+    let size = wgpu::Extent3d {
+        width: base_w,
+        height: base_h,
+        depth_or_array_layers: 1,
+    };
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size,
+        mip_level_count,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let mip5_cache = write_texture_full_mips(queue, &tex, base_w, base_h, mip_level_count, rgba);
     let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-    (tex, view)
+    (tex, view, mip5_cache)
 }
 
 fn create_slot_textures(
@@ -705,17 +943,26 @@ fn create_slot_textures(
     mr_rgba: &[u8],
     normal_rgba: &[u8],
 ) -> GpuSlotTextures {
-    let (_albedo, albedo_view) =
-        upload_rgba_texture(device, queue, "wt_slot_albedo", width, height, albedo_rgba);
-    let (_mr, mr_view) = upload_rgba_texture(device, queue, "wt_slot_mr", width, height, mr_rgba);
-    let (_normal, normal_view) =
-        upload_rgba_texture(device, queue, "wt_slot_normal", width, height, normal_rgba);
+    let base_w = width.max(1);
+    let base_h = height.max(1);
+    let mip_level_count = base_w.max(base_h).ilog2() + 1;
+    let (albedo_tex, albedo_view, albedo_mip5) =
+        upload_rgba_texture(device, queue, "wt_slot_albedo", base_w, base_h, albedo_rgba);
+    let (mr_tex, mr_view, mr_mip5) =
+        upload_rgba_texture(device, queue, "wt_slot_mr", base_w, base_h, mr_rgba);
+    let (normal_tex, normal_view, _) =
+        upload_rgba_texture(device, queue, "wt_slot_normal", base_w, base_h, normal_rgba);
     GpuSlotTextures {
-        _albedo,
+        width: base_w,
+        height: base_h,
+        mip_level_count,
+        albedo_tex,
         albedo_view,
-        _mr,
+        albedo_mip5,
+        mr_tex,
         mr_view,
-        _normal,
+        mr_mip5,
+        normal_tex,
         normal_view,
     }
 }
@@ -755,20 +1002,85 @@ impl CallbackTrait for ViewportCallback {
             }
         }
 
-        // 2. Upload any modified slot textures
+        // 2. Upload any modified slot textures (sub-rect in-place for brush strokes, selective channels otherwise)
         for up in &self.slot_uploads {
-            let gpu_slot = create_slot_textures(
-                device,
-                queue,
-                up.width,
-                up.height,
-                &up.albedo_rgba,
-                &up.mr_rgba,
-                &up.normal_gl_rgba,
-            );
-            renderer.slots.insert(up.slot_index, gpu_slot);
+            let dims_match = renderer
+                .slots
+                .get(&up.slot_index)
+                .is_some_and(|s| s.width == up.width && s.height == up.height);
+            if let Some(rect) = up.partial_rect
+                && dims_match
+                && let Some(gpu_slot) = renderer.slots.get_mut(&up.slot_index)
+            {
+                if let Some(ref sub) = up.albedo_rgba {
+                    update_rgba_texture_partial(
+                        queue,
+                        &gpu_slot.albedo_tex,
+                        gpu_slot.mip_level_count,
+                        &mut gpu_slot.albedo_mip5,
+                        rect,
+                        sub,
+                    );
+                }
+                if let Some(ref sub) = up.mr_rgba {
+                    update_rgba_texture_partial(
+                        queue,
+                        &gpu_slot.mr_tex,
+                        gpu_slot.mip_level_count,
+                        &mut gpu_slot.mr_mip5,
+                        rect,
+                        sub,
+                    );
+                }
+            } else if dims_match && let Some(gpu_slot) = renderer.slots.get_mut(&up.slot_index) {
+                if let Some(ref full) = up.albedo_rgba {
+                    gpu_slot.albedo_mip5 = write_texture_full_mips(
+                        queue,
+                        &gpu_slot.albedo_tex,
+                        gpu_slot.width,
+                        gpu_slot.height,
+                        gpu_slot.mip_level_count,
+                        full,
+                    );
+                }
+                if let Some(ref full) = up.mr_rgba {
+                    gpu_slot.mr_mip5 = write_texture_full_mips(
+                        queue,
+                        &gpu_slot.mr_tex,
+                        gpu_slot.width,
+                        gpu_slot.height,
+                        gpu_slot.mip_level_count,
+                        full,
+                    );
+                }
+                if let Some(ref full) = up.normal_gl_rgba {
+                    write_texture_full_mips(
+                        queue,
+                        &gpu_slot.normal_tex,
+                        gpu_slot.width,
+                        gpu_slot.height,
+                        gpu_slot.mip_level_count,
+                        full,
+                    );
+                }
+            } else if let (Some(albedo), Some(mr), Some(normal)) =
+                (&up.albedo_rgba, &up.mr_rgba, &up.normal_gl_rgba)
+            {
+                let gpu_slot =
+                    create_slot_textures(device, queue, up.width, up.height, albedo, mr, normal);
+                renderer.slots.insert(up.slot_index, gpu_slot);
+            }
             if let Ok(mut guard) = self.uploaded.lock() {
-                guard.slot_revs.insert(up.slot_index, up.revision);
+                guard.slot_revs.insert(
+                    up.slot_index,
+                    SlotRevState {
+                        rev: up.revision,
+                        mr_rev: up.mr_revision,
+                        normal_rev: up.normal_revision,
+                        width: up.width,
+                        height: up.height,
+                    },
+                );
             }
         }
 

@@ -12,6 +12,7 @@ bytemuck = { workspace = true }
 egui = { workspace = true }
 egui-wgpu = { workspace = true }
 glam = { workspace = true }
+rayon = { workspace = true }
 texturecraft-geom = { workspace = true }
 wgpu = { workspace = true }
 wt-project = { workspace = true }

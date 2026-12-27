@@ -3,7 +3,10 @@
 //! Wraps `storytold/texturecraft` (`texturecraft-geom`), `storytold/craft-libs` (`craft`),
 //! and `patodois/wt-unpack` (via `wt-model-bridge`) without forking.
 
+mod explorer;
 mod theme;
+
+use explorer::{ExplorerOutcome, WtVehicleExplorer};
 
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -13,14 +16,17 @@ use std::sync::{
 };
 
 use eframe::egui;
-use glam::Vec2;
+use glam::{Vec2, Vec3};
 use image::{ImageFormat, RgbaImage};
+use std::time::{Duration, Instant};
 use texturecraft_geom::OrbitCamera;
 use wt_blk::{MappingKind, SkinVehicleKind, TextureMapping};
 use wt_dds::{ExportFormat, ExportOptions, RgbaTexture, read_texture};
 use wt_project::{
-    BrushSettings, CamoPreset, LayerBlendMode, ShapeKind, SkinLayer, SkinLayerKind, SkinProject,
-    TextAlign, TextStyle, VariantTarget, WeatheringKind, available_font_presets, render_text_rgba,
+    BrushSettings, CamoPreset, LayerBlendMode, ShapeBorderJoin, ShapeFillKind, ShapeImageFit,
+    SkinLayer, SkinLayerKind, SkinProject, TextAlign, TextStyle, VariantTarget, VectorShapeKind,
+    VectorShapeSpec, WeatheringKind, available_font_presets, render_shape_spec_rgba,
+    render_text_rgba,
 };
 use wt_viewport::{ViewMode, ViewportRenderer, ViewportSyncState};
 
@@ -39,8 +45,193 @@ enum ActiveTool {
 
 impl ActiveTool {
     fn uses_brush_stroke(self) -> bool {
-        matches!(self, Self::Brush | Self::Eraser | Self::Line | Self::Shape)
+        matches!(self, Self::Brush | Self::Eraser)
     }
+
+    fn shows_transform_gizmo(self) -> bool {
+        matches!(
+            self,
+            Self::Orbit | Self::DecalStamp | Self::Shape | Self::Text | Self::Line
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GizmoHandle {
+    Move,
+    Corner(usize),
+    Edge(usize),
+    Rotate,
+}
+
+struct ActiveGizmoDrag {
+    is_3d: bool,
+    slot_idx: usize,
+    layer_idx: usize,
+    handle: GizmoHandle,
+    start_size: [f32; 2],
+    start_center_uv: [f32; 2],
+    start_rotation_deg: f32,
+    start_angle_rad: f32,
+    start_dist: f32,
+    start_axis_u: f32,
+    start_axis_v: f32,
+    center_screen: egui::Pos2,
+    axis_r_screen: egui::Vec2,
+    axis_u_screen: egui::Vec2,
+    last_recomposite: Instant,
+    dirty: bool,
+}
+
+fn project_world_to_screen(
+    view_proj: glam::Mat4,
+    rect: egui::Rect,
+    world: Vec3,
+) -> Option<egui::Pos2> {
+    let clip = view_proj * world.extend(1.0);
+    if clip.w <= 1e-4 {
+        return None;
+    }
+    let ndc = clip.truncate() / clip.w;
+    Some(egui::pos2(
+        rect.left() + (ndc.x * 0.5 + 0.5) * rect.width(),
+        rect.top() + (0.5 - ndc.y * 0.5) * rect.height(),
+    ))
+}
+
+fn point_in_quad(pt: egui::Pos2, q: [egui::Pos2; 4]) -> bool {
+    let mut pos_c = 0u32;
+    let mut neg_c = 0u32;
+    for i in 0..4 {
+        let a = q[i];
+        let b = q[(i + 1) % 4];
+        let cross = (b.x - a.x) * (pt.y - a.y) - (b.y - a.y) * (pt.x - a.x);
+        if cross > 0.0 {
+            pos_c += 1;
+        } else if cross < 0.0 {
+            neg_c += 1;
+        }
+    }
+    pos_c == 0 || neg_c == 0
+}
+
+fn hit_test_gizmo(
+    pt: egui::Pos2,
+    corners: [egui::Pos2; 4],
+    edges: [egui::Pos2; 4],
+    rot_handle: egui::Pos2,
+) -> Option<GizmoHandle> {
+    if pt.distance(rot_handle) <= 13.0 {
+        return Some(GizmoHandle::Rotate);
+    }
+    for (i, &c) in corners.iter().enumerate() {
+        if pt.distance(c) <= 12.0 {
+            return Some(GizmoHandle::Corner(i));
+        }
+    }
+    for (i, &e) in edges.iter().enumerate() {
+        if pt.distance(e) <= 10.0 {
+            return Some(GizmoHandle::Edge(i));
+        }
+    }
+    if point_in_quad(pt, corners) {
+        return Some(GizmoHandle::Move);
+    }
+    None
+}
+
+fn gizmo_cursor(handle: GizmoHandle, dragging: bool) -> egui::CursorIcon {
+    match handle {
+        GizmoHandle::Move => {
+            if dragging {
+                egui::CursorIcon::Grabbing
+            } else {
+                egui::CursorIcon::Grab
+            }
+        }
+        GizmoHandle::Rotate => egui::CursorIcon::Alias,
+        GizmoHandle::Corner(0 | 2) => egui::CursorIcon::ResizeNwSe,
+        GizmoHandle::Corner(_) => egui::CursorIcon::ResizeNeSw,
+        GizmoHandle::Edge(0 | 2) => egui::CursorIcon::ResizeVertical,
+        GizmoHandle::Edge(_) => egui::CursorIcon::ResizeHorizontal,
+    }
+}
+
+fn draw_transform_gizmo(
+    painter: &egui::Painter,
+    corners: [egui::Pos2; 4],
+    edges: [egui::Pos2; 4],
+    center: egui::Pos2,
+    rot_handle: egui::Pos2,
+    active: Option<GizmoHandle>,
+) {
+    let accent = egui::Color32::from_rgb(56, 189, 248);
+    let accent_hi = egui::Color32::from_rgb(250, 204, 21);
+    let shadow = egui::Color32::from_rgba_unmultiplied(0, 0, 0, 180);
+
+    // Outer dark halo + crisp cyan quad frame
+    for i in 0..4 {
+        let seg = [corners[i], corners[(i + 1) % 4]];
+        painter.line_segment(seg, egui::Stroke::new(3.2, shadow));
+        painter.line_segment(seg, egui::Stroke::new(1.6, accent));
+    }
+
+    // Rotation stem (from top edge midpoint edges[0])
+    painter.line_segment([edges[0], rot_handle], egui::Stroke::new(3.0, shadow));
+    painter.line_segment([edges[0], rot_handle], egui::Stroke::new(1.6, accent));
+
+    // Subtle center crosshair
+    painter.line_segment(
+        [center - egui::vec2(6.0, 0.0), center + egui::vec2(6.0, 0.0)],
+        egui::Stroke::new(1.4, accent),
+    );
+    painter.line_segment(
+        [center - egui::vec2(0.0, 6.0), center + egui::vec2(0.0, 6.0)],
+        egui::Stroke::new(1.4, accent),
+    );
+
+    // 4 edge resize handles
+    for (i, &ep) in edges.iter().enumerate() {
+        let r = egui::Rect::from_center_size(ep, egui::vec2(7.0, 7.0));
+        let col = if active == Some(GizmoHandle::Edge(i)) {
+            accent_hi
+        } else {
+            accent
+        };
+        painter.rect_filled(r, 1.5, egui::Color32::WHITE);
+        painter.rect_stroke(
+            r,
+            1.5,
+            egui::Stroke::new(1.5, col),
+            egui::StrokeKind::Outside,
+        );
+    }
+
+    // 4 corner resize handles
+    for (i, &cp) in corners.iter().enumerate() {
+        let r = egui::Rect::from_center_size(cp, egui::vec2(9.0, 9.0));
+        let col = if active == Some(GizmoHandle::Corner(i)) {
+            accent_hi
+        } else {
+            accent
+        };
+        painter.rect_filled(r, 2.0, egui::Color32::WHITE);
+        painter.rect_stroke(
+            r,
+            2.0,
+            egui::Stroke::new(1.8, col),
+            egui::StrokeKind::Outside,
+        );
+    }
+
+    // Top circular rotation handle
+    let rcol = if active == Some(GizmoHandle::Rotate) {
+        accent_hi
+    } else {
+        accent
+    };
+    painter.circle_filled(rot_handle, 6.5, egui::Color32::WHITE);
+    painter.circle_stroke(rot_handle, 6.5, egui::Stroke::new(2.0, rcol));
 }
 
 /// Paint.NET-style quick color swatches (tactical War Thunder + high-contrast marking palette).
@@ -63,6 +254,27 @@ const QUICK_SWATCHES: [[u8; 3]; 16] = [
     [236, 72, 153],  // Magenta / Anime Pink
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShapeFillModeUi {
+    Solid,
+    Image,
+    Camo,
+    None,
+}
+
+impl ShapeFillModeUi {
+    const ALL: [Self; 4] = [Self::Solid, Self::Image, Self::Camo, Self::None];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Solid => "Solid",
+            Self::Image => "Image",
+            Self::Camo => "Camo",
+            Self::None => "None",
+        }
+    }
+}
+
 struct PendingDecal {
     name: String,
     image: RgbaTexture,
@@ -78,6 +290,7 @@ struct StartupOptions {
     tool: Option<ActiveTool>,
     skin_dir: Option<PathBuf>,
     vehicle_path: Option<PathBuf>,
+    force_explorer: bool,
 }
 
 struct SingleShotCaptureState {
@@ -101,6 +314,8 @@ struct DemoCaptureState {
     in_flight: bool,
 }
 
+type Brush3dDragState = (egui::Pos2, Option<(usize, Vec2)>, Option<(usize, Vec2)>);
+
 struct WtSkinCraftApp {
     project: SkinProject,
     camera: OrbitCamera,
@@ -115,18 +330,41 @@ struct WtSkinCraftApp {
     secondary_color: [u8; 3],
     /// Paint Bucket tolerance percentage (`0..=100%`).
     fill_tolerance_pct: f32,
-    /// Shape tool geometry (`Rectangle` / `Ellipse`) and fill mode.
-    shape_kind: ShapeKind,
-    shape_filled: bool,
+    /// Shape tool geometry (placed as a non-destructive decal layer).
+    vector_shape_kind: VectorShapeKind,
+    shape_fill_mode: ShapeFillModeUi,
+    shape_fill_image: Option<PendingDecal>,
+    shape_image_fit: ShapeImageFit,
+    shape_image_scale: f32,
+    shape_image_offset: [f32; 2],
+    shape_image_rotation: f32,
+    shape_camo_preset: CamoPreset,
+    shape_camo_scale: f32,
+    shape_camo_seed: u32,
+    shape_outline_px: f32,
+    shape_outline_color: [u8; 3],
+    shape_border_join: ShapeBorderJoin,
+    shape_corner_radius: f32,
+    /// Line tool 3D stripe thickness (meters) and end cap style.
+    line_thickness_m: f32,
+    line_round_caps: bool,
     /// 2D UV canvas zoom (`1.0` = fit to pane) and pan offset in logical points.
     uv_zoom: f32,
     uv_pan: egui::Vec2,
     /// Last UV point painted during a continuous drag stroke (prevents dotted gaps).
     last_uv_drag: Option<(usize, Vec2)>,
-    /// Active rubber-band drag `(start_uv, current_uv, use_secondary)` for Line / Shape tools.
+    /// Last 3D brush drag sample `(screen_pos, prev_primary_hit, prev_mirror_hit)`.
+    last_3d_brush_drag: Option<Brush3dDragState>,
+    /// Active rubber-band drag `(start_uv, current_uv, use_secondary)` for 2D Line / Shape tools.
     uv_shape_drag: Option<(Vec2, Vec2, bool)>,
-    /// Pending start point `(slot_idx, uv)` for 3D Line tool click-to-click drawing.
-    pending_3d_line_start: Option<(usize, Vec2)>,
+    /// Active 3D rubber-band Line drag `(start_screen, cur_screen, start_slot, start_pos, start_nrm)`.
+    line_3d_drag: Option<(egui::Pos2, egui::Pos2, usize, Vec3, Vec3)>,
+    /// Active interactive Move/Resize/Rotate transform gizmo drag.
+    active_gizmo_drag: Option<ActiveGizmoDrag>,
+    /// Show the interactive transform gizmo on the active Decal/Shape/Text/Line layer.
+    show_transform_gizmo: bool,
+    /// In-app War Thunder Model Explorer pre-step modal.
+    explorer: WtVehicleExplorer,
     pending_decal: Option<PendingDecal>,
     /// Use true 3D frustum projection when clicking the 3D viewport with the Decal tool.
     decal_project_3d: bool,
@@ -254,6 +492,11 @@ impl WtSkinCraftApp {
             None
         };
 
+        let open_explorer_on_launch = startup.force_explorer
+            || (pending_project_load.is_none()
+                && demo_capture.is_none()
+                && single_shot_capture.is_none());
+
         Self {
             project,
             camera,
@@ -266,13 +509,31 @@ impl WtSkinCraftApp {
             brush: BrushSettings::default(),
             secondary_color: [242, 244, 246],
             fill_tolerance_pct: 25.0,
-            shape_kind: ShapeKind::Rectangle,
-            shape_filled: true,
+            vector_shape_kind: VectorShapeKind::Rectangle,
+            shape_fill_mode: ShapeFillModeUi::Solid,
+            shape_fill_image: None,
+            shape_image_fit: ShapeImageFit::Cover,
+            shape_image_scale: 1.0,
+            shape_image_offset: [0.0, 0.0],
+            shape_image_rotation: 0.0,
+            shape_camo_preset: CamoPreset::Splinter,
+            shape_camo_scale: 6.0,
+            shape_camo_seed: 42,
+            shape_outline_px: 16.0,
+            shape_outline_color: [16, 20, 26],
+            shape_border_join: ShapeBorderJoin::Auto,
+            shape_corner_radius: 0.18,
+            line_thickness_m: 0.12,
+            line_round_caps: true,
             uv_zoom: 1.0,
             uv_pan: egui::Vec2::ZERO,
             last_uv_drag: None,
+            last_3d_brush_drag: None,
             uv_shape_drag: None,
-            pending_3d_line_start: None,
+            line_3d_drag: None,
+            active_gizmo_drag: None,
+            show_transform_gizmo: true,
+            explorer: WtVehicleExplorer::new(open_explorer_on_launch),
             pending_decal: None,
             decal_project_3d: true,
             decal_mirror_x: false,
@@ -514,54 +775,198 @@ impl WtSkinCraftApp {
         }
     }
 
+    fn current_shape_spec(&self, fill_rgb: [u8; 3]) -> VectorShapeSpec {
+        let fill = match self.shape_fill_mode {
+            ShapeFillModeUi::Solid => {
+                ShapeFillKind::Solid([fill_rgb[0], fill_rgb[1], fill_rgb[2], 255])
+            }
+            ShapeFillModeUi::Image => {
+                if let Some(ref img) = self.shape_fill_image {
+                    ShapeFillKind::Image {
+                        source_name: img.name.clone(),
+                        image: Arc::new(img.image.clone()),
+                        fit: self.shape_image_fit,
+                        scale: self.shape_image_scale,
+                        offset: self.shape_image_offset,
+                        rotation_deg: self.shape_image_rotation,
+                    }
+                } else {
+                    ShapeFillKind::Solid([fill_rgb[0], fill_rgb[1], fill_rgb[2], 255])
+                }
+            }
+            ShapeFillModeUi::Camo => ShapeFillKind::ProceduralCamo {
+                preset: self.shape_camo_preset,
+                scale: self.shape_camo_scale,
+                seed: self.shape_camo_seed,
+                opacity: 1.0,
+            },
+            ShapeFillModeUi::None => ShapeFillKind::None,
+        };
+        VectorShapeSpec {
+            kind: self.vector_shape_kind,
+            fill,
+            outline_color: [
+                self.shape_outline_color[0],
+                self.shape_outline_color[1],
+                self.shape_outline_color[2],
+                255,
+            ],
+            outline_width_px: self.shape_outline_px,
+            border_join: self.shape_border_join,
+            corner_radius_frac: self.shape_corner_radius,
+            opacity: self.brush.opacity.clamp(0.05, 1.0),
+        }
+    }
+
+    fn apply_decal_mirror_to_active(&mut self) {
+        let active_slot = self.project.active_slot;
+        let Some(active_layer) = self
+            .project
+            .slots
+            .get(active_slot)
+            .and_then(|s| s.active_layer)
+        else {
+            return;
+        };
+        let linked_gid = self
+            .project
+            .slots
+            .get(active_slot)
+            .and_then(|s| s.layers.get(active_layer))
+            .and_then(|l| match &l.kind {
+                SkinLayerKind::ProjectedDecal3D { group_id, .. } => Some(*group_id),
+                _ => None,
+            });
+        let Some(linked_gid) = linked_gid else {
+            return;
+        };
+        let undo_slots: Vec<usize> = if let Some(gid) = linked_gid {
+            self.project
+                .slots
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| {
+                    if i == active_slot
+                        || s.layers.iter().any(|l| {
+                            matches!(
+                                &l.kind,
+                                SkinLayerKind::ProjectedDecal3D {
+                                    group_id: Some(other),
+                                    ..
+                                } if *other == gid
+                            )
+                        })
+                    {
+                        Some(i)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        } else {
+            vec![active_slot]
+        };
+        self.project.push_undo_for_slots(&undo_slots);
+        let mirror = self.decal_mirror_x;
+        let axis_z = self.project.vehicle_pack.is_some();
+        if let Some(slot) = self.project.slots.get_mut(active_slot)
+            && let Some(layer) = slot.layers.get_mut(active_layer)
+            && let SkinLayerKind::ProjectedDecal3D {
+                mirror_x,
+                mirror_axis_z,
+                ..
+            } = &mut layer.kind
+        {
+            *mirror_x = mirror;
+            *mirror_axis_z = axis_z;
+            slot.recomposite();
+        }
+        self.project
+            .sync_linked_decal_group(active_slot, active_layer);
+        self.status_line = if mirror {
+            "Enabled Left/Right Mirror on active 3D decal".into()
+        } else {
+            "Disabled Left/Right Mirror on active 3D decal".into()
+        };
+    }
+
     fn ensure_2d_uv_texture(&mut self, ctx: &egui::Context) -> Option<(egui::TextureId, [u32; 2])> {
         let slot_idx = self.project.active_slot;
         let slot = self.project.slots.get(slot_idx)?;
-        let needs_rebuild = match &self.uv_preview_cache {
-            Some((idx, rev, mode, _)) => {
-                *idx != slot_idx || *rev != slot.revision || *mode != self.view_mode
+        let sw = slot.width as usize;
+        let sh = slot.height as usize;
+        let max_dim = 1024u32;
+        let scale = (slot.width.max(slot.height) as f32 / max_dim as f32).max(1.0);
+        let pw = ((slot.width as f32 / scale).round() as usize).max(1);
+        let ph = ((slot.height as f32 / scale).round() as usize).max(1);
+
+        let sample_px = |sx: usize, sy: usize| -> egui::Color32 {
+            let i = (sy * sw + sx) * 4;
+            match self.view_mode {
+                ViewMode::FinalPbr | ViewMode::Albedo | ViewMode::UvChecker => {
+                    let p = &slot.composited_albedo_rgba[i..i + 4];
+                    egui::Color32::from_rgb(p[0], p[1], p[2])
+                }
+                ViewMode::CamoMask => {
+                    let a = slot.composited_albedo_rgba[i + 3];
+                    egui::Color32::from_rgb(a, a, a)
+                }
+                ViewMode::Roughness => {
+                    let r = slot.composited_mr_rgba[i + 1];
+                    egui::Color32::from_rgb(r, r, r)
+                }
+                ViewMode::Metallic => {
+                    let m = slot.composited_mr_rgba[i + 2];
+                    egui::Color32::from_rgb(m, m, m)
+                }
+                ViewMode::Normals => {
+                    let n = &slot.composited_normal_gl_rgba[i..i + 4];
+                    egui::Color32::from_rgb(n[0], n[1], n[2])
+                }
             }
-            None => true,
         };
 
-        if needs_rebuild {
-            // Downsample 4K/8K textures to max 1024px for crisp, instant 2D UV panel display
-            let max_dim = 1024u32;
-            let scale = (slot.width.max(slot.height) as f32 / max_dim as f32).max(1.0);
-            let pw = ((slot.width as f32 / scale).round() as usize).max(1);
-            let ph = ((slot.height as f32 / scale).round() as usize).max(1);
-            let sw = slot.width as usize;
-            let sh = slot.height as usize;
+        let mut updated_partial = false;
+        if let Some((cached_idx, cached_rev, cached_mode, handle)) = self.uv_preview_cache.as_mut()
+            && *cached_idx == slot_idx
+            && *cached_mode == self.view_mode
+        {
+            if *cached_rev == slot.revision {
+                return Some((handle.id(), [slot.width, slot.height]));
+            }
+            if let Some(dirty) = slot.dirty_rect_since(*cached_rev) {
+                let px0 = ((dirty.x0 as f32 / scale).floor() as usize).min(pw.saturating_sub(1));
+                let py0 = ((dirty.y0 as f32 / scale).floor() as usize).min(ph.saturating_sub(1));
+                let px1 = ((dirty.x1 as f32 / scale).ceil() as usize + 1).clamp(px0 + 1, pw);
+                let py1 = ((dirty.y1 as f32 / scale).ceil() as usize + 1).clamp(py0 + 1, ph);
+                let rw = px1 - px0;
+                let rh = py1 - py0;
+                let mut pixels = Vec::with_capacity(rw * rh);
+                for y in py0..py1 {
+                    let sy = (y * sh / ph).min(sh - 1);
+                    for x in px0..px1 {
+                        let sx = (x * sw / pw).min(sw - 1);
+                        pixels.push(sample_px(sx, sy));
+                    }
+                }
+                let sub = egui::ColorImage {
+                    size: [rw, rh],
+                    source_size: egui::Vec2::new(rw as f32, rh as f32),
+                    pixels,
+                };
+                handle.set_partial([px0, py0], sub, egui::TextureOptions::LINEAR);
+                *cached_rev = slot.revision;
+                updated_partial = true;
+            }
+        }
 
+        if !updated_partial {
             let mut pixels = Vec::with_capacity(pw * ph);
             for y in 0..ph {
                 let sy = (y * sh / ph).min(sh - 1);
                 for x in 0..pw {
                     let sx = (x * sw / pw).min(sw - 1);
-                    let i = (sy * sw + sx) * 4;
-                    let c = match self.view_mode {
-                        ViewMode::FinalPbr | ViewMode::Albedo | ViewMode::UvChecker => {
-                            let p = &slot.composited_albedo_rgba[i..i + 4];
-                            egui::Color32::from_rgb(p[0], p[1], p[2])
-                        }
-                        ViewMode::CamoMask => {
-                            let a = slot.composited_albedo_rgba[i + 3];
-                            egui::Color32::from_rgb(a, a, a)
-                        }
-                        ViewMode::Roughness => {
-                            let r = slot.composited_mr_rgba[i + 1];
-                            egui::Color32::from_rgb(r, r, r)
-                        }
-                        ViewMode::Metallic => {
-                            let m = slot.composited_mr_rgba[i + 2];
-                            egui::Color32::from_rgb(m, m, m)
-                        }
-                        ViewMode::Normals => {
-                            let n = &slot.composited_normal_gl_rgba[i..i + 4];
-                            egui::Color32::from_rgb(n[0], n[1], n[2])
-                        }
-                    };
-                    pixels.push(c);
+                    pixels.push(sample_px(sx, sy));
                 }
             }
             let color_img = egui::ColorImage {
@@ -653,13 +1058,31 @@ impl WtSkinCraftApp {
                     self.active_tool = ActiveTool::ColorPicker;
                 } else if i.key_pressed(egui::Key::O) {
                     self.active_tool = ActiveTool::Line;
-                    self.pending_3d_line_start = None;
+                    self.line_3d_drag = None;
                 } else if i.key_pressed(egui::Key::S) {
                     self.active_tool = ActiveTool::Shape;
                 } else if i.key_pressed(egui::Key::D) {
                     self.active_tool = ActiveTool::DecalStamp;
                 } else if i.key_pressed(egui::Key::T) {
                     self.active_tool = ActiveTool::Text;
+                } else if i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter) {
+                    self.show_transform_gizmo = false;
+                    self.active_gizmo_drag = None;
+                    self.line_3d_drag = None;
+                } else if i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace) {
+                    let sidx = self.project.active_slot;
+                    if let Some(slot) = self.project.slots.get(sidx)
+                        && let Some(lidx) = slot.active_layer
+                        && let Some(layer) = slot.layers.get(lidx)
+                        && matches!(
+                            layer.kind,
+                            SkinLayerKind::Decal { .. } | SkinLayerKind::ProjectedDecal3D { .. }
+                        )
+                    {
+                        self.project.remove_layer_at(sidx, lidx);
+                        self.active_gizmo_drag = None;
+                        self.status_line = "Deleted active decal/shape layer".into();
+                    }
                 } else if i.key_pressed(egui::Key::X) {
                     std::mem::swap(&mut self.brush.color, &mut self.secondary_color);
                     self.status_line = "Swapped Primary & Secondary colors".into();
@@ -747,6 +1170,11 @@ impl WtSkinCraftApp {
                             {
                                 self.open_skin_dir(&dir, &ctx);
                             }
+                        }
+                        if ui.button("Browse War Thunder Models...").clicked() {
+                            let ctx = ui.ctx().clone();
+                            ui.close();
+                            self.explorer.open_explorer(&ctx);
                         }
                         if ui.button("Attach 3D Vehicle Pack (.wtveh)...").clicked() {
                             ui.close();
@@ -843,6 +1271,20 @@ impl WtSkinCraftApp {
                             self.export_wt_live_zip();
                         }
                     });
+
+                    if ui
+                        .button(
+                            egui::RichText::new("WT Models")
+                                .size(11.5)
+                                .color(theme::colors::ACCENT_TEXT),
+                        )
+                        .on_hover_text(
+                            "Browse & extract vehicles directly from your War Thunder install",
+                        )
+                        .clicked()
+                    {
+                        self.explorer.open_explorer(ui.ctx());
+                    }
 
                     if ui
                         .add_enabled(self.project.can_undo(), egui::Button::new("Undo"))
@@ -996,7 +1438,7 @@ impl WtSkinCraftApp {
                                             .clicked()
                                         {
                                             self.active_tool = tool;
-                                            self.pending_3d_line_start = None;
+                                            self.line_3d_drag = None;
                                         }
                                         if i % 3 == 2 {
                                             ui.end_row();
@@ -1071,12 +1513,42 @@ impl WtSkinCraftApp {
                                     if self.active_tool != ActiveTool::Line {
                                         ui.checkbox(
                                             &mut self.brush.symmetry_x,
-                                            "Mirror Symmetry (X = 0)",
+                                            "Mirror Left / Right (Symmetry)",
                                         );
                                     } else {
+                                        ui.checkbox(
+                                            &mut self.decal_project_3d,
+                                            "3D Stripe Projection (Seam-Free)",
+                                        );
+                                        if self.decal_project_3d {
+                                            if ui
+                                                .checkbox(
+                                                    &mut self.decal_mirror_x,
+                                                    "Mirror Left / Right (Symmetry)",
+                                                )
+                                                .changed()
+                                            {
+                                                self.apply_decal_mirror_to_active();
+                                            }
+                                            ui.checkbox(
+                                                &mut self.decal_span_all_parts,
+                                                "Span All Parts",
+                                            );
+                                            ui.checkbox(&mut self.line_round_caps, "Round Caps");
+                                            ui.horizontal(|ui| {
+                                                ui.label("3D Width (m)");
+                                                ui.add(
+                                                    egui::Slider::new(
+                                                        &mut self.line_thickness_m,
+                                                        0.02..=0.80,
+                                                    )
+                                                    .max_decimals(2),
+                                                );
+                                            });
+                                        }
                                         ui.label(
                                             egui::RichText::new(
-                                                "2D: Drag to draw line · 3D: Click start then end.",
+                                                "Click & drag on 3D model or 2D UV to draw a crisp straight line. Drag handles afterward to move, resize, or rotate.",
                                             )
                                             .size(10.5)
                                             .color(theme::colors::TEXT_SECONDARY),
@@ -1115,7 +1587,7 @@ impl WtSkinCraftApp {
                                     ui.add_space(4.0);
                                     ui.checkbox(
                                         &mut self.brush.symmetry_x,
-                                        "Mirror Symmetry (X = 0)",
+                                        "Mirror Left / Right (Symmetry)",
                                     );
                                     ui.label(
                                         egui::RichText::new(
@@ -1135,43 +1607,267 @@ impl WtSkinCraftApp {
                                     );
                                 }
                                 ActiveTool::Shape => {
-                                    ui.horizontal(|ui| {
-                                        if theme::pill_toggle(
-                                            ui,
-                                            self.shape_kind == ShapeKind::Rectangle,
-                                            "Rectangle",
-                                        )
-                                        .clicked()
+                                    ui.checkbox(
+                                        &mut self.decal_project_3d,
+                                        "3D Frustum Projection (Seam-Free)",
+                                    );
+                                    if self.decal_project_3d {
+                                        if ui
+                                            .checkbox(
+                                                &mut self.decal_mirror_x,
+                                                "Mirror Left / Right (Symmetry)",
+                                            )
+                                            .changed()
                                         {
-                                            self.shape_kind = ShapeKind::Rectangle;
+                                            self.apply_decal_mirror_to_active();
                                         }
-                                        if theme::pill_toggle(
-                                            ui,
-                                            self.shape_kind == ShapeKind::Ellipse,
-                                            "Ellipse",
-                                        )
-                                        .clicked()
-                                        {
-                                            self.shape_kind = ShapeKind::Ellipse;
+                                        ui.checkbox(
+                                            &mut self.decal_span_all_parts,
+                                            "Span All Parts",
+                                        );
+                                    }
+                                    ui.add_space(4.0);
+                                    let col_w = ((ui.available_width() - 6.0) / 2.0).max(70.0);
+                                    egui::Grid::new("vector_shape_grid")
+                                        .num_columns(2)
+                                        .spacing([6.0, 4.0])
+                                        .show(ui, |ui| {
+                                            for (i, kind) in
+                                                VectorShapeKind::ALL.iter().copied().enumerate()
+                                            {
+                                                let sel = self.vector_shape_kind == kind;
+                                                let fill = if sel {
+                                                    theme::colors::ACCENT_FILL
+                                                } else {
+                                                    theme::colors::WIDGET_BG
+                                                };
+                                                let stroke = if sel {
+                                                    egui::Stroke::new(1.0, theme::colors::ACCENT)
+                                                } else {
+                                                    egui::Stroke::new(
+                                                        1.0,
+                                                        theme::colors::CARD_BORDER,
+                                                    )
+                                                };
+                                                let txt = if sel {
+                                                    theme::colors::ACCENT_TEXT
+                                                } else {
+                                                    theme::colors::TEXT_SECONDARY
+                                                };
+                                                if ui
+                                                    .add_sized(
+                                                        [col_w, 23.0],
+                                                        egui::Button::new(
+                                                            egui::RichText::new(kind.label())
+                                                                .size(11.0)
+                                                                .color(txt),
+                                                        )
+                                                        .fill(fill)
+                                                        .stroke(stroke)
+                                                        .corner_radius(egui::CornerRadius::same(5)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.vector_shape_kind = kind;
+                                                }
+                                                if i % 2 == 1 {
+                                                    ui.end_row();
+                                                }
+                                            }
+                                        });
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new("Fill Mode")
+                                            .size(10.5)
+                                            .color(theme::colors::TEXT_SECONDARY),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        for fm in ShapeFillModeUi::ALL {
+                                            if theme::pill_toggle(
+                                                ui,
+                                                self.shape_fill_mode == fm,
+                                                fm.label(),
+                                            )
+                                            .clicked()
+                                            {
+                                                self.shape_fill_mode = fm;
+                                            }
                                         }
                                     });
+                                    match self.shape_fill_mode {
+                                        ShapeFillModeUi::Solid => {
+                                            ui.label(
+                                                egui::RichText::new("Uses Primary color as fill.")
+                                                    .size(10.0)
+                                                    .color(theme::colors::TEXT_MUTED),
+                                            );
+                                        }
+                                        ShapeFillModeUi::Image => {
+                                            ui.horizontal(|ui| {
+                                                if ui.small_button("Load Fill Image...").clicked()
+                                                    && let Some(path) = rfd::FileDialog::new()
+                                                        .add_filter(
+                                                            "Images",
+                                                            &["png", "webp", "tga", "jpg", "jpeg"],
+                                                        )
+                                                        .pick_file()
+                                                    && let Ok(img) = read_texture(&path)
+                                                {
+                                                    let name = path
+                                                        .file_name()
+                                                        .and_then(|s| s.to_str())
+                                                        .unwrap_or("fill.png")
+                                                        .to_string();
+                                                    self.shape_fill_image =
+                                                        Some(PendingDecal { name, image: img });
+                                                }
+                                                if let Some(d) = self.pending_decal.as_ref()
+                                                    && ui.small_button("Use Decal Image").clicked()
+                                                {
+                                                    self.shape_fill_image = Some(PendingDecal {
+                                                        name: d.name.clone(),
+                                                        image: d.image.clone(),
+                                                    });
+                                                }
+                                            });
+                                            if let Some(ref fi) = self.shape_fill_image {
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "Image: {} ({}×{})",
+                                                        fi.name, fi.image.width, fi.image.height
+                                                    ))
+                                                    .size(10.0)
+                                                    .color(theme::colors::SUCCESS),
+                                                );
+                                            } else {
+                                                ui.label(
+                                                    egui::RichText::new("No fill image loaded (falls back to Primary color).")
+                                                        .size(10.0)
+                                                        .color(theme::colors::TEXT_MUTED),
+                                                );
+                                            }
+                                            egui::Grid::new("shape_img_fill_grid")
+                                                .num_columns(2)
+                                                .spacing([8.0, 3.0])
+                                                .show(ui, |ui| {
+                                                    ui.label("Fit");
+                                                    egui::ComboBox::from_id_salt("shape_img_fit")
+                                                        .selected_text(self.shape_image_fit.label())
+                                                        .show_ui(ui, |ui| {
+                                                            for f in ShapeImageFit::ALL {
+                                                                ui.selectable_value(
+                                                                    &mut self.shape_image_fit,
+                                                                    f,
+                                                                    f.label(),
+                                                                );
+                                                            }
+                                                        });
+                                                    ui.end_row();
+                                                    ui.label("Scale");
+                                                    ui.add(egui::Slider::new(
+                                                        &mut self.shape_image_scale,
+                                                        0.2..=4.0,
+                                                    ));
+                                                    ui.end_row();
+                                                    ui.label("Rotate °");
+                                                    ui.add(egui::Slider::new(
+                                                        &mut self.shape_image_rotation,
+                                                        -180.0..=180.0,
+                                                    ));
+                                                    ui.end_row();
+                                                    ui.label("Offset X");
+                                                    ui.add(egui::Slider::new(
+                                                        &mut self.shape_image_offset[0],
+                                                        -1.0..=1.0,
+                                                    ));
+                                                    ui.end_row();
+                                                    ui.label("Offset Y");
+                                                    ui.add(egui::Slider::new(
+                                                        &mut self.shape_image_offset[1],
+                                                        -1.0..=1.0,
+                                                    ));
+                                                    ui.end_row();
+                                                });
+                                        }
+                                        ShapeFillModeUi::Camo => {
+                                            egui::Grid::new("shape_camo_fill_grid")
+                                                .num_columns(2)
+                                                .spacing([8.0, 3.0])
+                                                .show(ui, |ui| {
+                                                    ui.label("Preset");
+                                                    egui::ComboBox::from_id_salt(
+                                                        "shape_camo_preset",
+                                                    )
+                                                    .selected_text(self.shape_camo_preset.label())
+                                                    .show_ui(ui, |ui| {
+                                                        for p in CamoPreset::ALL {
+                                                            ui.selectable_value(
+                                                                &mut self.shape_camo_preset,
+                                                                p,
+                                                                p.label(),
+                                                            );
+                                                        }
+                                                    });
+                                                    ui.end_row();
+                                                    ui.label("Scale");
+                                                    ui.add(egui::Slider::new(
+                                                        &mut self.shape_camo_scale,
+                                                        1.0..=24.0,
+                                                    ));
+                                                    ui.end_row();
+                                                    ui.label("Seed");
+                                                    ui.add(egui::Slider::new(
+                                                        &mut self.shape_camo_seed,
+                                                        0..=9999,
+                                                    ));
+                                                    ui.end_row();
+                                                });
+                                        }
+                                        ShapeFillModeUi::None => {}
+                                    }
                                     ui.add_space(4.0);
-                                    ui.checkbox(&mut self.shape_filled, "Filled Shape");
                                     egui::Grid::new("shape_props_grid")
                                         .num_columns(2)
-                                        .spacing([8.0, 5.0])
+                                        .spacing([8.0, 4.0])
                                         .show(ui, |ui| {
-                                            if !self.shape_filled {
-                                                ui.label("Outline");
-                                                ui.add(
-                                                    egui::Slider::new(
-                                                        &mut self.brush.radius_uv,
-                                                        0.002..=0.12,
-                                                    )
-                                                    .max_decimals(3),
-                                                );
+                                            ui.label("Border px");
+                                            ui.add(egui::Slider::new(
+                                                &mut self.shape_outline_px,
+                                                0.0..=64.0,
+                                            ));
+                                            ui.end_row();
+
+                                            ui.label("Border #");
+                                            ui.color_edit_button_srgb(
+                                                &mut self.shape_outline_color,
+                                            );
+                                            ui.end_row();
+
+                                            ui.label("Corners");
+                                            egui::ComboBox::from_id_salt("shape_border_join")
+                                                .selected_text(self.shape_border_join.label())
+                                                .show_ui(ui, |ui| {
+                                                    for j in ShapeBorderJoin::ALL {
+                                                        ui.selectable_value(
+                                                            &mut self.shape_border_join,
+                                                            j,
+                                                            j.label(),
+                                                        );
+                                                    }
+                                                });
+                                            ui.end_row();
+
+                                            if self.vector_shape_kind == VectorShapeKind::RoundedRect
+                                            {
+                                                ui.label("Radius");
+                                                ui.add(egui::Slider::new(
+                                                    &mut self.shape_corner_radius,
+                                                    0.04..=0.8,
+                                                ));
                                                 ui.end_row();
                                             }
+
                                             ui.label("Opacity");
                                             ui.add(egui::Slider::new(
                                                 &mut self.brush.opacity,
@@ -1181,7 +1877,7 @@ impl WtSkinCraftApp {
                                         });
                                     ui.label(
                                         egui::RichText::new(
-                                            "Drag on 2D UV canvas (Right-drag = Secondary color).",
+                                            "Click 3D model or drag on 2D UV to insert shape as a movable decal layer. Edit fill & border live in the Layer Inspector.",
                                         )
                                         .size(10.5)
                                         .color(theme::colors::TEXT_SECONDARY),
@@ -1193,10 +1889,15 @@ impl WtSkinCraftApp {
                                         "3D Frustum Projection (Seam-Free)",
                                     );
                                     if self.decal_project_3d {
-                                        ui.checkbox(
-                                            &mut self.decal_mirror_x,
-                                            "Mirror Across X = 0",
-                                        );
+                                        if ui
+                                            .checkbox(
+                                                &mut self.decal_mirror_x,
+                                                "Mirror Left / Right (Symmetry)",
+                                            )
+                                            .changed()
+                                        {
+                                            self.apply_decal_mirror_to_active();
+                                        }
                                         ui.checkbox(
                                             &mut self.decal_span_all_parts,
                                             "Span All Parts (Hull + Turret)",
@@ -1264,7 +1965,7 @@ impl WtSkinCraftApp {
                                         });
                                         ui.label(
                                             egui::RichText::new(
-                                                "Click on 3D mesh or 2D UV to place decal.",
+                                                "Click on 3D mesh or 2D UV to place. Drag box/handles to move, resize, or rotate · Del to remove.",
                                             )
                                             .size(11.0)
                                             .color(theme::colors::TEXT_SECONDARY),
@@ -1285,10 +1986,15 @@ impl WtSkinCraftApp {
                                         "3D Frustum Projection (Seam-Free)",
                                     );
                                     if self.decal_project_3d {
-                                        ui.checkbox(
-                                            &mut self.decal_mirror_x,
-                                            "Mirror Across X = 0",
-                                        );
+                                        if ui
+                                            .checkbox(
+                                                &mut self.decal_mirror_x,
+                                                "Mirror Left / Right (Symmetry)",
+                                            )
+                                            .changed()
+                                        {
+                                            self.apply_decal_mirror_to_active();
+                                        }
                                         ui.checkbox(
                                             &mut self.decal_span_all_parts,
                                             "Span All Parts",
@@ -1815,8 +2521,10 @@ impl WtSkinCraftApp {
 
                         // 2. Paint.NET-Style Layers Card
                         let active_slot = self.project.active_slot;
+                        let is_wtveh = self.project.vehicle_pack.is_some();
                         let mut remove_idx: Option<usize> = None;
                         let mut sync_layer_idx: Option<usize> = None;
+                        let mut synced_mirror: Option<bool> = None;
                         let mut layer_action: Option<(&'static str, usize)> = None;
 
                         theme::section_card(ui, "Layer Stack", |ui| {
@@ -1965,6 +2673,7 @@ impl WtSkinCraftApp {
                                                     .inner;
                                                 if name_clicked {
                                                     slot.active_layer = Some(idx);
+                                                    self.show_transform_gizmo = true;
                                                 }
                                                 ui.with_layout(
                                                     egui::Layout::right_to_left(
@@ -2103,6 +2812,7 @@ impl WtSkinCraftApp {
                                             angle_cutoff_deg,
                                             rotation_deg,
                                             mirror_x,
+                                            mirror_axis_z,
                                             block_tank_camo,
                                             ..
                                         } => {
@@ -2149,7 +2859,17 @@ impl WtSkinCraftApp {
                                                         .changed();
                                                     ui.end_row();
                                                 });
-                                            ch |= ui.checkbox(mirror_x, "Mirror X = 0").changed();
+                                            if ui
+                                                .checkbox(
+                                                    mirror_x,
+                                                    "Mirror Left / Right (Symmetry)",
+                                                )
+                                                .changed()
+                                            {
+                                                *mirror_axis_z = is_wtveh;
+                                                synced_mirror = Some(*mirror_x);
+                                                ch = true;
+                                            }
                                             ch |= ui
                                                 .checkbox(
                                                     block_tank_camo,
@@ -2239,8 +2959,274 @@ impl WtSkinCraftApp {
                             }
                         });
 
+                        if let Some(m) = synced_mirror {
+                            self.decal_mirror_x = m;
+                        }
                         if let Some(layer_idx) = sync_layer_idx {
                             self.project.sync_linked_decal_group(active_slot, layer_idx);
+                        }
+
+                        // Live Vector Shape Fill & Border Editor in Layer Inspector
+                        let mut rerasterize_shape = false;
+                        if let Some(slot) = self.project.slots.get_mut(active_slot)
+                            && let Some(active_idx) = slot.active_layer
+                            && let Some(layer) = slot.layers.get_mut(active_idx)
+                            && let Some(spec) = match &mut layer.kind {
+                                SkinLayerKind::Decal { shape_spec, .. }
+                                | SkinLayerKind::ProjectedDecal3D { shape_spec, .. } => {
+                                    shape_spec.as_mut()
+                                }
+                                _ => None,
+                            }
+                        {
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new("SHAPE FILL & BORDER")
+                                    .size(10.5)
+                                    .strong()
+                                    .color(theme::colors::TEXT_SECONDARY),
+                            );
+                            egui::Grid::new("inspector_shape_grid")
+                                .num_columns(2)
+                                .spacing([8.0, 4.0])
+                                .show(ui, |ui| {
+                                    ui.label("Shape");
+                                    egui::ComboBox::from_id_salt("insp_shape_kind")
+                                        .selected_text(spec.kind.label())
+                                        .show_ui(ui, |ui| {
+                                            for k in VectorShapeKind::ALL {
+                                                if ui
+                                                    .selectable_value(&mut spec.kind, k, k.label())
+                                                    .changed()
+                                                {
+                                                    rerasterize_shape = true;
+                                                }
+                                            }
+                                        });
+                                    ui.end_row();
+                                    ui.label("Border px");
+                                    rerasterize_shape |= ui
+                                        .add(egui::Slider::new(
+                                            &mut spec.outline_width_px,
+                                            0.0..=64.0,
+                                        ))
+                                        .changed();
+                                    ui.end_row();
+                                    ui.label("Border #");
+                                    let mut brgb = [
+                                        spec.outline_color[0],
+                                        spec.outline_color[1],
+                                        spec.outline_color[2],
+                                    ];
+                                    if ui.color_edit_button_srgb(&mut brgb).changed() {
+                                        spec.outline_color = [brgb[0], brgb[1], brgb[2], 255];
+                                        rerasterize_shape = true;
+                                    }
+                                    ui.end_row();
+                                    ui.label("Corners");
+                                    egui::ComboBox::from_id_salt("insp_border_join")
+                                        .selected_text(spec.border_join.label())
+                                        .show_ui(ui, |ui| {
+                                            for j in ShapeBorderJoin::ALL {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut spec.border_join,
+                                                        j,
+                                                        j.label(),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    rerasterize_shape = true;
+                                                }
+                                            }
+                                        });
+                                    ui.end_row();
+                                });
+                            let cur_fm = match spec.fill {
+                                ShapeFillKind::Solid(_) => ShapeFillModeUi::Solid,
+                                ShapeFillKind::Image { .. } => ShapeFillModeUi::Image,
+                                ShapeFillKind::ProceduralCamo { .. } => ShapeFillModeUi::Camo,
+                                ShapeFillKind::None => ShapeFillModeUi::None,
+                            };
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                for fm in ShapeFillModeUi::ALL {
+                                    if theme::pill_toggle(ui, cur_fm == fm, fm.label()).clicked()
+                                        && fm != cur_fm
+                                    {
+                                        spec.fill = match fm {
+                                            ShapeFillModeUi::Solid => ShapeFillKind::Solid([
+                                                self.brush.color[0],
+                                                self.brush.color[1],
+                                                self.brush.color[2],
+                                                255,
+                                            ]),
+                                            ShapeFillModeUi::Image => {
+                                                if let Some(ref fi) = self.shape_fill_image {
+                                                    ShapeFillKind::Image {
+                                                        source_name: fi.name.clone(),
+                                                        image: Arc::new(fi.image.clone()),
+                                                        fit: self.shape_image_fit,
+                                                        scale: self.shape_image_scale,
+                                                        offset: self.shape_image_offset,
+                                                        rotation_deg: self.shape_image_rotation,
+                                                    }
+                                                } else if let Some(ref d) = self.pending_decal {
+                                                    ShapeFillKind::Image {
+                                                        source_name: d.name.clone(),
+                                                        image: Arc::new(d.image.clone()),
+                                                        fit: self.shape_image_fit,
+                                                        scale: self.shape_image_scale,
+                                                        offset: self.shape_image_offset,
+                                                        rotation_deg: self.shape_image_rotation,
+                                                    }
+                                                } else {
+                                                    ShapeFillKind::Solid([
+                                                        self.brush.color[0],
+                                                        self.brush.color[1],
+                                                        self.brush.color[2],
+                                                        255,
+                                                    ])
+                                                }
+                                            }
+                                            ShapeFillModeUi::Camo => {
+                                                ShapeFillKind::ProceduralCamo {
+                                                    preset: self.shape_camo_preset,
+                                                    scale: self.shape_camo_scale,
+                                                    seed: self.shape_camo_seed,
+                                                    opacity: 1.0,
+                                                }
+                                            }
+                                            ShapeFillModeUi::None => ShapeFillKind::None,
+                                        };
+                                        rerasterize_shape = true;
+                                    }
+                                }
+                            });
+                            match &mut spec.fill {
+                                ShapeFillKind::Solid(col) => {
+                                    let mut rgb = [col[0], col[1], col[2]];
+                                    if ui.color_edit_button_srgb(&mut rgb).changed() {
+                                        *col = [rgb[0], rgb[1], rgb[2], 255];
+                                        rerasterize_shape = true;
+                                    }
+                                }
+                                ShapeFillKind::Image {
+                                    source_name,
+                                    image,
+                                    fit,
+                                    scale,
+                                    offset,
+                                    rotation_deg,
+                                } => {
+                                    if ui.small_button("Load Fill Image...").clicked()
+                                        && let Some(path) = rfd::FileDialog::new()
+                                            .add_filter(
+                                                "Images",
+                                                &["png", "webp", "tga", "jpg", "jpeg"],
+                                            )
+                                            .pick_file()
+                                        && let Ok(img) = read_texture(&path)
+                                    {
+                                        *source_name = path
+                                            .file_name()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or("fill.png")
+                                            .to_string();
+                                        *image = Arc::new(img);
+                                        rerasterize_shape = true;
+                                    }
+                                    egui::Grid::new("insp_img_fill_grid")
+                                        .num_columns(2)
+                                        .spacing([8.0, 3.0])
+                                        .show(ui, |ui| {
+                                            ui.label("Fit");
+                                            egui::ComboBox::from_id_salt("insp_img_fit")
+                                                .selected_text(fit.label())
+                                                .show_ui(ui, |ui| {
+                                                    for f in ShapeImageFit::ALL {
+                                                        if ui
+                                                            .selectable_value(fit, f, f.label())
+                                                            .changed()
+                                                        {
+                                                            rerasterize_shape = true;
+                                                        }
+                                                    }
+                                                });
+                                            ui.end_row();
+                                            ui.label("Scale");
+                                            rerasterize_shape |= ui
+                                                .add(egui::Slider::new(scale, 0.2..=4.0))
+                                                .changed();
+                                            ui.end_row();
+                                            ui.label("Rotate °");
+                                            rerasterize_shape |= ui
+                                                .add(egui::Slider::new(
+                                                    rotation_deg,
+                                                    -180.0..=180.0,
+                                                ))
+                                                .changed();
+                                            ui.end_row();
+                                            ui.label("Offset X");
+                                            rerasterize_shape |= ui
+                                                .add(egui::Slider::new(&mut offset[0], -1.0..=1.0))
+                                                .changed();
+                                            ui.end_row();
+                                            ui.label("Offset Y");
+                                            rerasterize_shape |= ui
+                                                .add(egui::Slider::new(&mut offset[1], -1.0..=1.0))
+                                                .changed();
+                                            ui.end_row();
+                                        });
+                                }
+                                ShapeFillKind::ProceduralCamo {
+                                    preset,
+                                    scale,
+                                    seed,
+                                    ..
+                                } => {
+                                    egui::Grid::new("insp_camo_fill_grid")
+                                        .num_columns(2)
+                                        .spacing([8.0, 3.0])
+                                        .show(ui, |ui| {
+                                            ui.label("Preset");
+                                            egui::ComboBox::from_id_salt("insp_camo_preset")
+                                                .selected_text(preset.label())
+                                                .show_ui(ui, |ui| {
+                                                    for p in CamoPreset::ALL {
+                                                        if ui
+                                                            .selectable_value(preset, p, p.label())
+                                                            .changed()
+                                                        {
+                                                            rerasterize_shape = true;
+                                                        }
+                                                    }
+                                                });
+                                            ui.end_row();
+                                            ui.label("Scale");
+                                            rerasterize_shape |= ui
+                                                .add(egui::Slider::new(scale, 1.0..=24.0))
+                                                .changed();
+                                            ui.end_row();
+                                            ui.label("Seed");
+                                            rerasterize_shape |=
+                                                ui.add(egui::Slider::new(seed, 0..=9999)).changed();
+                                            ui.end_row();
+                                        });
+                                }
+                                ShapeFillKind::None => {}
+                            }
+                        }
+                        if rerasterize_shape
+                            && let Some(active_idx) = self
+                                .project
+                                .slots
+                                .get(active_slot)
+                                .and_then(|s| s.active_layer)
+                        {
+                            self.project
+                                .rerasterize_shape_layer(active_slot, active_idx);
                         }
                         if let Some((act, idx)) = layer_action {
                             match act {
@@ -2396,16 +3382,334 @@ impl WtSkinCraftApp {
                 let aspect = (rect_3d.width().max(1.0)) / (rect_3d.height().max(1.0));
                 let ppp = ctx.pixels_per_point();
 
-                // Handle 3D camera + Paint.NET-style 3D tools
+                // Handle 3D camera + interactive transform gizmo + Paint.NET-style 3D tools
                 if resp_3d.hovered() {
                     let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
                     if scroll.abs() > 0.01 {
                         self.camera.zoom(scroll * 0.002);
                     }
                 }
-                let orbiting_3d = resp_3d.dragged_by(egui::PointerButton::Secondary)
-                    || ((self.active_tool == ActiveTool::Orbit || space_held)
-                        && resp_3d.dragged_by(egui::PointerButton::Primary));
+                let view_proj_3d = self.camera.view_proj(aspect);
+
+                // Compute projected screen-space 3D gizmo for active ProjectedDecal3D layer
+                let gizmo_3d_geo = if self.show_transform_gizmo
+                    && self.active_tool.shows_transform_gizmo()
+                    && let Some(slot) = self.project.slots.get(self.project.active_slot)
+                    && let Some(lidx) = slot.active_layer
+                    && let Some(layer) = slot.layers.get(lidx)
+                    && let SkinLayerKind::ProjectedDecal3D {
+                        origin,
+                        right,
+                        up,
+                        size_m,
+                        rotation_deg,
+                        ..
+                    } = &layer.kind
+                {
+                    let orig = Vec3::from_array(*origin);
+                    let r_ax = Vec3::from_array(*right).normalize_or(Vec3::X);
+                    let u_ax = Vec3::from_array(*up).normalize_or(Vec3::Y);
+                    let (sin_r, cos_r) = rotation_deg.to_radians().sin_cos();
+                    let r_rot = r_ax * cos_r + u_ax * sin_r;
+                    let u_rot = -r_ax * sin_r + u_ax * cos_r;
+                    let hw = size_m[0] * 0.5;
+                    let hh = size_m[1] * 0.5;
+                    let p_tl = orig - r_rot * hw + u_rot * hh;
+                    let p_tr = orig + r_rot * hw + u_rot * hh;
+                    let p_br = orig + r_rot * hw - u_rot * hh;
+                    let p_bl = orig - r_rot * hw - u_rot * hh;
+                    let p_top = orig + u_rot * hh;
+                    let p_right = orig + r_rot * hw;
+                    let p_bot = orig - u_rot * hh;
+                    let p_left = orig - r_rot * hw;
+                    if let (
+                        Some(sc_tl),
+                        Some(sc_tr),
+                        Some(sc_br),
+                        Some(sc_bl),
+                        Some(sc_top),
+                        Some(sc_right),
+                        Some(sc_bot),
+                        Some(sc_left),
+                        Some(sc_c),
+                    ) = (
+                        project_world_to_screen(view_proj_3d, rect_3d, p_tl),
+                        project_world_to_screen(view_proj_3d, rect_3d, p_tr),
+                        project_world_to_screen(view_proj_3d, rect_3d, p_br),
+                        project_world_to_screen(view_proj_3d, rect_3d, p_bl),
+                        project_world_to_screen(view_proj_3d, rect_3d, p_top),
+                        project_world_to_screen(view_proj_3d, rect_3d, p_right),
+                        project_world_to_screen(view_proj_3d, rect_3d, p_bot),
+                        project_world_to_screen(view_proj_3d, rect_3d, p_left),
+                        project_world_to_screen(view_proj_3d, rect_3d, orig),
+                    ) {
+                        let up_dir = (sc_top - sc_c).normalized();
+                        let rot_sc = if up_dir.length_sq() > 0.1 {
+                            sc_top + up_dir * 26.0
+                        } else {
+                            sc_top - egui::vec2(0.0, 26.0)
+                        };
+                        let right_dir = (sc_right - sc_c).normalized();
+                        Some((
+                            self.project.active_slot,
+                            lidx,
+                            [sc_tl, sc_tr, sc_br, sc_bl],
+                            [sc_top, sc_right, sc_bot, sc_left],
+                            sc_c,
+                            rot_sc,
+                            right_dir,
+                            up_dir,
+                            *size_m,
+                            *rotation_deg,
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let mut gizmo_consumed_3d = false;
+                if !space_held
+                    && !resp_3d.dragged_by(egui::PointerButton::Secondary)
+                    && !resp_3d.dragged_by(egui::PointerButton::Middle)
+                {
+                    let shift_held = ctx.input(|i| i.modifiers.shift);
+                    if let Some((
+                        g_slot,
+                        g_layer,
+                        corners,
+                        edges,
+                        center_sc,
+                        rot_sc,
+                        r_dir,
+                        u_dir,
+                        cur_size,
+                        cur_rot,
+                    )) = gizmo_3d_geo
+                    {
+                        if let Some(hover) = resp_3d.hover_pos()
+                            && self.active_gizmo_drag.is_none()
+                            && let Some(h) = hit_test_gizmo(hover, corners, edges, rot_sc)
+                        {
+                            ctx.set_cursor_icon(gizmo_cursor(h, false));
+                        }
+
+                        if resp_3d.drag_started_by(egui::PointerButton::Primary)
+                            && let Some(ptr) = resp_3d.interact_pointer_pos()
+                            && let Some(handle) = hit_test_gizmo(ptr, corners, edges, rot_sc)
+                        {
+                            let linked_gid = self
+                                .project
+                                .slots
+                                .get(g_slot)
+                                .and_then(|s| s.layers.get(g_layer))
+                                .and_then(|l| match &l.kind {
+                                    SkinLayerKind::ProjectedDecal3D { group_id, .. } => *group_id,
+                                    _ => None,
+                                });
+                            let undo_slots: Vec<usize> = if let Some(gid) = linked_gid {
+                                self.project
+                                    .slots
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(|(i, s)| {
+                                        if i == g_slot
+                                            || s.layers.iter().any(|l| {
+                                                matches!(
+                                                    &l.kind,
+                                                    SkinLayerKind::ProjectedDecal3D {
+                                                        group_id: Some(og),
+                                                        ..
+                                                    } if *og == gid
+                                                )
+                                            })
+                                        {
+                                            Some(i)
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .collect()
+                            } else {
+                                vec![g_slot]
+                            };
+                            self.project.push_undo_for_slots(&undo_slots);
+                            let rel = ptr - center_sc;
+                            self.active_gizmo_drag = Some(ActiveGizmoDrag {
+                                is_3d: true,
+                                slot_idx: g_slot,
+                                layer_idx: g_layer,
+                                handle,
+                                start_size: cur_size,
+                                start_center_uv: [0.0, 0.0],
+                                start_rotation_deg: cur_rot,
+                                start_angle_rad: rel.y.atan2(rel.x),
+                                start_dist: rel.length().max(12.0),
+                                start_axis_u: rel.dot(r_dir).abs().max(8.0),
+                                start_axis_v: rel.dot(u_dir).abs().max(8.0),
+                                center_screen: center_sc,
+                                axis_r_screen: r_dir,
+                                axis_u_screen: u_dir,
+                                last_recomposite: Instant::now(),
+                                dirty: false,
+                            });
+                        }
+                    }
+
+                    if let Some(drag) = self.active_gizmo_drag.as_mut()
+                        && drag.is_3d
+                    {
+                        gizmo_consumed_3d = true;
+                        ctx.set_cursor_icon(gizmo_cursor(drag.handle, true));
+                        if resp_3d.dragged_by(egui::PointerButton::Primary)
+                            && let Some(ptr) = resp_3d.interact_pointer_pos()
+                        {
+                            let mut changed = false;
+                            match drag.handle {
+                                GizmoHandle::Move => {
+                                    let ndc_x =
+                                        ((ptr.x - rect_3d.left()) / rect_3d.width()) * 2.0 - 1.0;
+                                    let ndc_y =
+                                        1.0 - ((ptr.y - rect_3d.top()) / rect_3d.height()) * 2.0;
+                                    let ray = self.camera.ray(Vec2::new(ndc_x, ndc_y), aspect);
+                                    if let Some((_, wp, wn, _)) = self.project.pick_3d(ray) {
+                                        let (new_r, new_u) = SkinProject::recompute_decal_basis(wn);
+                                        if let Some(layer) = self
+                                            .project
+                                            .slots
+                                            .get_mut(drag.slot_idx)
+                                            .and_then(|s| s.layers.get_mut(drag.layer_idx))
+                                            && let SkinLayerKind::ProjectedDecal3D {
+                                                origin,
+                                                normal,
+                                                right,
+                                                up,
+                                                ..
+                                            } = &mut layer.kind
+                                        {
+                                            *origin = wp.to_array();
+                                            *normal = wn.to_array();
+                                            *right = new_r;
+                                            *up = new_u;
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                                GizmoHandle::Rotate => {
+                                    let rel = ptr - drag.center_screen;
+                                    let ang = rel.y.atan2(rel.x);
+                                    let delta_deg = (ang - drag.start_angle_rad).to_degrees();
+                                    if let Some(layer) = self
+                                        .project
+                                        .slots
+                                        .get_mut(drag.slot_idx)
+                                        .and_then(|s| s.layers.get_mut(drag.layer_idx))
+                                        && let SkinLayerKind::ProjectedDecal3D {
+                                            rotation_deg, ..
+                                        } = &mut layer.kind
+                                    {
+                                        *rotation_deg =
+                                            (drag.start_rotation_deg - delta_deg).rem_euclid(360.0);
+                                        if *rotation_deg > 180.0 {
+                                            *rotation_deg -= 360.0;
+                                        }
+                                        changed = true;
+                                    }
+                                }
+                                GizmoHandle::Corner(_) => {
+                                    let rel = ptr - drag.center_screen;
+                                    if let Some(layer) = self
+                                        .project
+                                        .slots
+                                        .get_mut(drag.slot_idx)
+                                        .and_then(|s| s.layers.get_mut(drag.layer_idx))
+                                        && let SkinLayerKind::ProjectedDecal3D { size_m, .. } =
+                                            &mut layer.kind
+                                    {
+                                        if shift_held {
+                                            let sx = (rel.dot(drag.axis_r_screen).abs()
+                                                / drag.start_axis_u)
+                                                .clamp(0.1, 10.0);
+                                            let sy = (rel.dot(drag.axis_u_screen).abs()
+                                                / drag.start_axis_v)
+                                                .clamp(0.1, 10.0);
+                                            size_m[0] = (drag.start_size[0] * sx).clamp(0.04, 24.0);
+                                            size_m[1] = (drag.start_size[1] * sy).clamp(0.04, 24.0);
+                                        } else {
+                                            let scale = (rel.length() / drag.start_dist)
+                                                .clamp(0.08, 12.0);
+                                            size_m[0] =
+                                                (drag.start_size[0] * scale).clamp(0.04, 24.0);
+                                            size_m[1] =
+                                                (drag.start_size[1] * scale).clamp(0.04, 24.0);
+                                        }
+                                        changed = true;
+                                    }
+                                }
+                                GizmoHandle::Edge(edge_idx) => {
+                                    let rel = ptr - drag.center_screen;
+                                    if let Some(layer) = self
+                                        .project
+                                        .slots
+                                        .get_mut(drag.slot_idx)
+                                        .and_then(|s| s.layers.get_mut(drag.layer_idx))
+                                        && let SkinLayerKind::ProjectedDecal3D { size_m, .. } =
+                                            &mut layer.kind
+                                    {
+                                        if edge_idx == 1 || edge_idx == 3 {
+                                            let sx = (rel.dot(drag.axis_r_screen).abs()
+                                                / drag.start_axis_u)
+                                                .clamp(0.1, 10.0);
+                                            size_m[0] = (drag.start_size[0] * sx).clamp(0.04, 24.0);
+                                        } else {
+                                            let sy = (rel.dot(drag.axis_u_screen).abs()
+                                                / drag.start_axis_v)
+                                                .clamp(0.1, 10.0);
+                                            size_m[1] = (drag.start_size[1] * sy).clamp(0.04, 24.0);
+                                        }
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            if changed {
+                                drag.dirty = true;
+                                if drag.last_recomposite.elapsed() >= Duration::from_millis(50) {
+                                    let sidx = drag.slot_idx;
+                                    let lidx = drag.layer_idx;
+                                    if let Some(slot) = self.project.slots.get_mut(sidx) {
+                                        slot.recomposite();
+                                    }
+                                    self.project.sync_linked_decal_group(sidx, lidx);
+                                    drag.last_recomposite = Instant::now();
+                                    drag.dirty = false;
+                                }
+                            }
+                        }
+                        if resp_3d.drag_stopped()
+                            && let Some(done) = self.active_gizmo_drag.take()
+                        {
+                            let rerasterized = matches!(
+                                done.handle,
+                                GizmoHandle::Edge(_) | GizmoHandle::Corner(_)
+                            ) && self
+                                .project
+                                .rerasterize_shape_layer(done.slot_idx, done.layer_idx);
+                            if !rerasterized && done.dirty {
+                                if let Some(slot) = self.project.slots.get_mut(done.slot_idx) {
+                                    slot.recomposite();
+                                }
+                                self.project
+                                    .sync_linked_decal_group(done.slot_idx, done.layer_idx);
+                            }
+                        }
+                    }
+                }
+
+                let orbiting_3d = !gizmo_consumed_3d
+                    && (resp_3d.dragged_by(egui::PointerButton::Secondary)
+                        || ((self.active_tool == ActiveTool::Orbit || space_held)
+                            && resp_3d.dragged_by(egui::PointerButton::Primary)));
                 if orbiting_3d {
                     let d = resp_3d.drag_delta();
                     self.camera.orbit(d.x * 0.007, d.y * 0.007);
@@ -2416,6 +3720,7 @@ impl WtSkinCraftApp {
                 }
 
                 if !space_held
+                    && !gizmo_consumed_3d
                     && let Some(pos) = resp_3d.interact_pointer_pos()
                 {
                     let ndc_x = ((pos.x - rect_3d.left()) / rect_3d.width()) * 2.0 - 1.0;
@@ -2423,21 +3728,40 @@ impl WtSkinCraftApp {
                     let ray = self.camera.ray(Vec2::new(ndc_x, ndc_y), aspect);
 
                     match self.active_tool {
-                        ActiveTool::Brush if resp_3d.dragged_by(egui::PointerButton::Primary) => {
+                        ActiveTool::Brush | ActiveTool::Eraser
+                            if resp_3d.dragged_by(egui::PointerButton::Primary)
+                                || resp_3d.clicked_by(egui::PointerButton::Primary) =>
+                        {
+                            let erase = self.active_tool == ActiveTool::Eraser;
                             if resp_3d.drag_started_by(egui::PointerButton::Primary)
-                                && let Some((slot_idx, _, _, _)) = self.project.pick_3d(ray)
+                                || resp_3d.clicked_by(egui::PointerButton::Primary)
                             {
-                                self.project.push_undo_for_slot(slot_idx);
+                                if let Some((slot_idx, _, _, _)) = self.project.pick_3d(ray) {
+                                    self.project.push_undo_for_slot(slot_idx);
+                                }
+                                self.last_3d_brush_drag = None;
                             }
-                            self.project.paint_3d(ray, self.brush);
-                        }
-                        ActiveTool::Eraser if resp_3d.dragged_by(egui::PointerButton::Primary) => {
-                            if resp_3d.drag_started_by(egui::PointerButton::Primary)
-                                && let Some((slot_idx, _, _, _)) = self.project.pick_3d(ray)
-                            {
-                                self.project.push_undo_for_slot(slot_idx);
+                            let (from_ray, prev_pri, prev_mir) =
+                                if let Some((prev_pos, pp, pm)) = self.last_3d_brush_drag {
+                                    let pnx =
+                                        ((prev_pos.x - rect_3d.left()) / rect_3d.width()) * 2.0
+                                            - 1.0;
+                                    let pny = 1.0
+                                        - ((prev_pos.y - rect_3d.top()) / rect_3d.height()) * 2.0;
+                                    (
+                                        Some(self.camera.ray(Vec2::new(pnx, pny), aspect)),
+                                        pp,
+                                        pm,
+                                    )
+                                } else {
+                                    (None, None, None)
+                                };
+                            let (_, next_pri, next_mir) = self.project.paint_3d_stroke(
+                                from_ray, ray, prev_pri, prev_mir, self.brush, erase,
+                            );
+                            if next_pri.is_some() {
+                                self.last_3d_brush_drag = Some((pos, next_pri, next_mir));
                             }
-                            self.project.erase_3d(ray, self.brush);
                         }
                         ActiveTool::PaintBucket
                             if resp_3d.clicked_by(egui::PointerButton::Primary) =>
@@ -2472,22 +3796,108 @@ impl WtSkinCraftApp {
                                 }
                             }
                         }
-                        ActiveTool::Line if resp_3d.clicked_by(egui::PointerButton::Primary) => {
-                            if let Some((slot_idx, _, _, uv)) = self.project.pick_3d(ray) {
-                                let uv_wrap = Vec2::new(uv.x.rem_euclid(1.0), uv.y.rem_euclid(1.0));
-                                if let Some((start_slot, start_uv)) =
-                                    self.pending_3d_line_start.take()
-                                    && start_slot == slot_idx
-                                {
-                                    self.project.push_undo_for_slot(slot_idx);
-                                    if let Some(slot) = self.project.slots.get_mut(slot_idx) {
-                                        slot.paint_uv_line(start_uv, uv_wrap, self.brush, false);
+                        ActiveTool::Line => {
+                            if resp_3d.drag_started_by(egui::PointerButton::Primary)
+                                && let Some((slot_idx, wp, wn, _)) = self.project.pick_3d(ray)
+                            {
+                                self.line_3d_drag = Some((pos, pos, slot_idx, wp, wn));
+                            } else if resp_3d.dragged_by(egui::PointerButton::Primary)
+                                && let Some(ld) = self.line_3d_drag.as_mut()
+                            {
+                                ld.1 = pos;
+                            } else if resp_3d.drag_stopped()
+                                && let Some((_, _, s_slot, sp, sn)) = self.line_3d_drag.take()
+                                && let Some((e_slot, ep, en, _)) = self.project.pick_3d(ray)
+                            {
+                                let col = [
+                                    self.brush.color[0],
+                                    self.brush.color[1],
+                                    self.brush.color[2],
+                                    (self.brush.opacity.clamp(0.05, 1.0) * 255.0).round() as u8,
+                                ];
+                                if let Some(slots) = self.project.project_line_3d(
+                                    (s_slot, sp, sn),
+                                    (e_slot, ep, en),
+                                    self.line_thickness_m,
+                                    col,
+                                    [0, 0, 0, 0],
+                                    0.0,
+                                    self.line_round_caps,
+                                    self.decal_mirror_x,
+                                    self.decal_span_all_parts,
+                                ) {
+                                    self.show_transform_gizmo = true;
+                                    self.status_line = format!(
+                                        "Projected 3D line across {} part(s) — drag handles to adjust!",
+                                        slots.len()
+                                    );
+                                }
+                            }
+                        }
+                        ActiveTool::Shape if resp_3d.clicked_by(egui::PointerButton::Primary) => {
+                            let spec = self.current_shape_spec(self.brush.color);
+                            let label = spec.kind.label();
+                            match render_shape_spec_rgba(&spec, 1.0, 1024) {
+                                Ok(img) => {
+                                    if self.decal_project_3d {
+                                        if let Some(slots) = self.project.project_decal_3d_deferred(
+                                            ray,
+                                            label,
+                                            img,
+                                            self.decal_mirror_x,
+                                            self.decal_span_all_parts,
+                                        ) {
+                                            for &sidx in &slots {
+                                                if let Some(slot) =
+                                                    self.project.slots.get_mut(sidx)
+                                                    && let Some(lidx) = slot.active_layer
+                                                    && let Some(layer) = slot.layers.get_mut(lidx)
+                                                    && let SkinLayerKind::ProjectedDecal3D {
+                                                        shape_spec,
+                                                        ..
+                                                    } = &mut layer.kind
+                                                {
+                                                    *shape_spec = Some(spec.clone());
+                                                }
+                                                if let Some(slot) = self.project.slots.get_mut(sidx)
+                                                {
+                                                    slot.recomposite();
+                                                }
+                                            }
+                                            self.show_transform_gizmo = true;
+                                            self.status_line = format!(
+                                                "Inserted 3D shape `{label}` on {} part(s) — drag handles or edit Fill/Border!",
+                                                slots.len()
+                                            );
+                                        }
+                                    } else if let Some((slot_idx, _, _, uv)) =
+                                        self.project.pick_3d(ray)
+                                    {
+                                        self.project.push_undo_for_slot(slot_idx);
+                                        if let Some(slot) = self.project.slots.get_mut(slot_idx) {
+                                            let mut layer = SkinLayer::new_decal(
+                                                format!("Shape: {label}"),
+                                                label,
+                                                img,
+                                                [uv.x.rem_euclid(1.0), uv.y.rem_euclid(1.0)],
+                                            );
+                                            if let SkinLayerKind::Decal { shape_spec, .. } =
+                                                &mut layer.kind
+                                            {
+                                                *shape_spec = Some(spec);
+                                            }
+                                            slot.layers.push(layer);
+                                            slot.active_layer = Some(slot.layers.len() - 1);
+                                            slot.recomposite();
+                                            self.project.active_slot = slot_idx;
+                                            self.show_transform_gizmo = true;
+                                            self.status_line =
+                                                format!("Inserted shape `{label}` as decal layer!");
+                                        }
                                     }
-                                    self.status_line = "Drew straight 3D line".into();
-                                } else {
-                                    self.pending_3d_line_start = Some((slot_idx, uv_wrap));
-                                    self.status_line =
-                                        "Line start set — click end point on 3D model".into();
+                                }
+                                Err(e) => {
+                                    self.status_line = format!("Shape render failed: {e:#}");
                                 }
                             }
                         }
@@ -2505,8 +3915,9 @@ impl WtSkinCraftApp {
                                         self.decal_mirror_x,
                                         self.decal_span_all_parts,
                                     ) {
+                                        self.show_transform_gizmo = true;
                                         self.status_line = format!(
-                                            "Projected 3D decal `{name}` across {} vehicle part(s)!",
+                                            "Projected 3D decal `{name}` across {} part(s) — drag handles to move/resize!",
                                             slots.len()
                                         );
                                     }
@@ -2525,8 +3936,10 @@ impl WtSkinCraftApp {
                                         slot.active_layer = Some(slot.layers.len() - 1);
                                         slot.recomposite();
                                         self.project.active_slot = slot_idx;
-                                        self.status_line =
-                                            format!("Stamped UV decal `{name}` in 3D!");
+                                        self.show_transform_gizmo = true;
+                                        self.status_line = format!(
+                                            "Stamped UV decal `{name}` — drag handles to adjust!"
+                                        );
                                     }
                                 }
                             }
@@ -2569,6 +3982,7 @@ impl WtSkinCraftApp {
                                                     "Projected vector text `{label}` onto {} part(s)!",
                                                     slots.len()
                                                 );
+                                                self.show_transform_gizmo = true;
                                             }
                                         } else if let Some((slot_idx, _, _, uv)) =
                                             self.project.pick_3d(ray)
@@ -2600,6 +4014,10 @@ impl WtSkinCraftApp {
                     }
                 }
 
+                if resp_3d.drag_stopped() || !resp_3d.dragged_by(egui::PointerButton::Primary) {
+                    self.last_3d_brush_drag = None;
+                }
+
                 let show_sym = matches!(
                     self.active_tool,
                     ActiveTool::Brush | ActiveTool::Eraser | ActiveTool::PaintBucket
@@ -2617,6 +4035,31 @@ impl WtSkinCraftApp {
                 );
                 ui.painter()
                     .add(egui_wgpu::Callback::new_paint_callback(rect_3d, cb));
+
+                // Draw live 3D rubber-band Line preview & interactive Transform Gizmo overlay
+                let p3d = ui.painter().with_clip_rect(rect_3d);
+                if let Some((p0, p1, _, _, _)) = self.line_3d_drag {
+                    let col = egui::Color32::from_rgb(
+                        self.brush.color[0],
+                        self.brush.color[1],
+                        self.brush.color[2],
+                    );
+                    p3d.line_segment(
+                        [p0, p1],
+                        egui::Stroke::new(6.0, egui::Color32::from_rgba_unmultiplied(0, 0, 0, 170)),
+                    );
+                    p3d.line_segment([p0, p1], egui::Stroke::new(3.2, col));
+                    p3d.circle_filled(p0, 5.0, egui::Color32::WHITE);
+                    p3d.circle_filled(p1, 5.0, col);
+                }
+                if let Some((_, _, corners, edges, center_sc, rot_sc, _, _, _, _)) = gizmo_3d_geo {
+                    let active_h = self
+                        .active_gizmo_drag
+                        .as_ref()
+                        .filter(|d| d.is_3d)
+                        .map(|d| d.handle);
+                    draw_transform_gizmo(&p3d, corners, edges, center_sc, rot_sc, active_h);
+                }
 
                 // Floating translucent glass HUD pill
                 let (badge, dot) = if let Some(label) = &self.project.mesh_label {
@@ -2719,7 +4162,249 @@ impl WtSkinCraftApp {
                             )
                         };
 
+                        // Compute 2D UV interactive Transform Gizmo for active Decal layer
+                        let gizmo_2d_geo = if self.show_transform_gizmo
+                            && self.active_tool.shows_transform_gizmo()
+                            && let Some(slot) = self.project.slots.get(self.project.active_slot)
+                            && let Some(lidx) = slot.active_layer
+                            && let Some(layer) = slot.layers.get(lidx)
+                            && let SkinLayerKind::Decal {
+                                center_uv,
+                                scale_uv,
+                                rotation_deg,
+                                ..
+                            } = &layer.kind
+                        {
+                            let c_sc = uv_to_pos(Vec2::from_array(*center_uv));
+                            let (sin_r, cos_r) = rotation_deg.to_radians().sin_cos();
+                            let r_dir = egui::vec2(cos_r, sin_r);
+                            let u_dir = egui::vec2(-sin_r, cos_r);
+                            let hw = scale_uv[0] * 0.5 * img_rect.width();
+                            let hh = scale_uv[1] * 0.5 * img_rect.height();
+                            let tl = c_sc - r_dir * hw - u_dir * hh;
+                            let tr = c_sc + r_dir * hw - u_dir * hh;
+                            let br = c_sc + r_dir * hw + u_dir * hh;
+                            let bl = c_sc - r_dir * hw + u_dir * hh;
+                            let top = c_sc - u_dir * hh;
+                            let right = c_sc + r_dir * hw;
+                            let bot = c_sc + u_dir * hh;
+                            let left = c_sc - r_dir * hw;
+                            let rot_sc = top - u_dir * 26.0;
+                            Some((
+                                self.project.active_slot,
+                                lidx,
+                                [tl, tr, br, bl],
+                                [top, right, bot, left],
+                                c_sc,
+                                rot_sc,
+                                r_dir,
+                                u_dir,
+                                *center_uv,
+                                *scale_uv,
+                                *rotation_deg,
+                            ))
+                        } else {
+                            None
+                        };
+
+                        let mut gizmo_consumed_2d = false;
                         if !panning_2d && !space_held {
+                            let shift_held = ctx.input(|i| i.modifiers.shift);
+                            if let Some((
+                                g_slot,
+                                g_layer,
+                                corners,
+                                edges,
+                                center_sc,
+                                rot_sc,
+                                r_dir,
+                                u_dir,
+                                cur_c,
+                                cur_scale,
+                                cur_rot,
+                            )) = gizmo_2d_geo
+                            {
+                                if let Some(hover) = pane_resp.hover_pos()
+                                    && self.active_gizmo_drag.is_none()
+                                    && let Some(h) = hit_test_gizmo(hover, corners, edges, rot_sc)
+                                {
+                                    ctx.set_cursor_icon(gizmo_cursor(h, false));
+                                }
+
+                                if pane_resp.drag_started_by(egui::PointerButton::Primary)
+                                    && let Some(ptr) = pane_resp.interact_pointer_pos()
+                                    && let Some(handle) =
+                                        hit_test_gizmo(ptr, corners, edges, rot_sc)
+                                {
+                                    self.project.push_undo_for_slot(g_slot);
+                                    let rel = ptr - center_sc;
+                                    self.active_gizmo_drag = Some(ActiveGizmoDrag {
+                                        is_3d: false,
+                                        slot_idx: g_slot,
+                                        layer_idx: g_layer,
+                                        handle,
+                                        start_size: cur_scale,
+                                        start_center_uv: cur_c,
+                                        start_rotation_deg: cur_rot,
+                                        start_angle_rad: rel.y.atan2(rel.x),
+                                        start_dist: rel.length().max(10.0),
+                                        start_axis_u: rel.dot(r_dir).abs().max(8.0),
+                                        start_axis_v: rel.dot(u_dir).abs().max(8.0),
+                                        center_screen: center_sc,
+                                        axis_r_screen: r_dir,
+                                        axis_u_screen: u_dir,
+                                        last_recomposite: Instant::now(),
+                                        dirty: false,
+                                    });
+                                }
+                            }
+
+                            if let Some(drag) = self.active_gizmo_drag.as_mut()
+                                && !drag.is_3d
+                            {
+                                gizmo_consumed_2d = true;
+                                ctx.set_cursor_icon(gizmo_cursor(drag.handle, true));
+                                if pane_resp.dragged_by(egui::PointerButton::Primary)
+                                    && let Some(ptr) = pane_resp.interact_pointer_pos()
+                                {
+                                    let mut changed = false;
+                                    match drag.handle {
+                                        GizmoHandle::Move => {
+                                            let rel = ptr - drag.center_screen;
+                                            if let Some(layer) = self
+                                                .project
+                                                .slots
+                                                .get_mut(drag.slot_idx)
+                                                .and_then(|s| s.layers.get_mut(drag.layer_idx))
+                                                && let SkinLayerKind::Decal { center_uv, .. } =
+                                                    &mut layer.kind
+                                            {
+                                                center_uv[0] = (drag.start_center_uv[0]
+                                                    + rel.x / img_rect.width())
+                                                .clamp(0.0, 1.0);
+                                                center_uv[1] = (drag.start_center_uv[1]
+                                                    + rel.y / img_rect.height())
+                                                .clamp(0.0, 1.0);
+                                                changed = true;
+                                            }
+                                        }
+                                        GizmoHandle::Rotate => {
+                                            let rel = ptr - drag.center_screen;
+                                            let ang = rel.y.atan2(rel.x);
+                                            let delta_deg = (ang - drag.start_angle_rad).to_degrees();
+                                            if let Some(layer) = self
+                                                .project
+                                                .slots
+                                                .get_mut(drag.slot_idx)
+                                                .and_then(|s| s.layers.get_mut(drag.layer_idx))
+                                                && let SkinLayerKind::Decal {
+                                                    rotation_deg, ..
+                                                } = &mut layer.kind
+                                            {
+                                                *rotation_deg =
+                                                    (drag.start_rotation_deg + delta_deg)
+                                                        .rem_euclid(360.0);
+                                                if *rotation_deg > 180.0 {
+                                                    *rotation_deg -= 360.0;
+                                                }
+                                                changed = true;
+                                            }
+                                        }
+                                        GizmoHandle::Corner(_) => {
+                                            let rel = ptr - drag.center_screen;
+                                            if let Some(layer) = self
+                                                .project
+                                                .slots
+                                                .get_mut(drag.slot_idx)
+                                                .and_then(|s| s.layers.get_mut(drag.layer_idx))
+                                                && let SkinLayerKind::Decal { scale_uv, .. } =
+                                                    &mut layer.kind
+                                            {
+                                                if shift_held {
+                                                    let sx = (rel.dot(drag.axis_r_screen).abs()
+                                                        / drag.start_axis_u)
+                                                        .clamp(0.1, 8.0);
+                                                    let sy = (rel.dot(drag.axis_u_screen).abs()
+                                                        / drag.start_axis_v)
+                                                        .clamp(0.1, 8.0);
+                                                    scale_uv[0] =
+                                                        (drag.start_size[0] * sx).clamp(0.02, 2.0);
+                                                    scale_uv[1] =
+                                                        (drag.start_size[1] * sy).clamp(0.02, 2.0);
+                                                } else {
+                                                    let sc = (rel.length() / drag.start_dist)
+                                                        .clamp(0.1, 8.0);
+                                                    scale_uv[0] =
+                                                        (drag.start_size[0] * sc).clamp(0.02, 2.0);
+                                                    scale_uv[1] =
+                                                        (drag.start_size[1] * sc).clamp(0.02, 2.0);
+                                                }
+                                                changed = true;
+                                            }
+                                        }
+                                        GizmoHandle::Edge(edge_idx) => {
+                                            let rel = ptr - drag.center_screen;
+                                            if let Some(layer) = self
+                                                .project
+                                                .slots
+                                                .get_mut(drag.slot_idx)
+                                                .and_then(|s| s.layers.get_mut(drag.layer_idx))
+                                                && let SkinLayerKind::Decal { scale_uv, .. } =
+                                                    &mut layer.kind
+                                            {
+                                                if edge_idx == 1 || edge_idx == 3 {
+                                                    let sx = (rel.dot(drag.axis_r_screen).abs()
+                                                        / drag.start_axis_u)
+                                                        .clamp(0.1, 8.0);
+                                                    scale_uv[0] =
+                                                        (drag.start_size[0] * sx).clamp(0.02, 2.0);
+                                                } else {
+                                                    let sy = (rel.dot(drag.axis_u_screen).abs()
+                                                        / drag.start_axis_v)
+                                                        .clamp(0.1, 8.0);
+                                                    scale_uv[1] =
+                                                        (drag.start_size[1] * sy).clamp(0.02, 2.0);
+                                                }
+                                                changed = true;
+                                            }
+                                        }
+                                    }
+                                    if changed {
+                                        drag.dirty = true;
+                                        if drag.last_recomposite.elapsed()
+                                            >= Duration::from_millis(50)
+                                        {
+                                            if let Some(slot) =
+                                                self.project.slots.get_mut(drag.slot_idx)
+                                            {
+                                                slot.recomposite();
+                                            }
+                                            drag.last_recomposite = Instant::now();
+                                            drag.dirty = false;
+                                        }
+                                    }
+                                }
+                                if pane_resp.drag_stopped()
+                                    && let Some(done) = self.active_gizmo_drag.take()
+                                {
+                                    let rerasterized = matches!(
+                                        done.handle,
+                                        GizmoHandle::Edge(_) | GizmoHandle::Corner(_)
+                                    ) && self
+                                        .project
+                                        .rerasterize_shape_layer(done.slot_idx, done.layer_idx);
+                                    if !rerasterized
+                                        && done.dirty
+                                        && let Some(slot) =
+                                            self.project.slots.get_mut(done.slot_idx)
+                                    {
+                                        slot.recomposite();
+                                    }
+                                }
+                            }
+                        }
+
+                        if !panning_2d && !space_held && !gizmo_consumed_2d {
                             let pri_down = pane_resp.dragged_by(egui::PointerButton::Primary);
                             let sec_down = pane_resp.dragged_by(egui::PointerButton::Secondary);
                             let pri_start = pane_resp.drag_started_by(egui::PointerButton::Primary);
@@ -2807,9 +4492,36 @@ impl WtSkinCraftApp {
                                                 ));
                                                 slot.active_layer = Some(slot.layers.len() - 1);
                                                 slot.recomposite();
+                                                self.show_transform_gizmo = true;
                                                 self.status_line = format!(
-                                                    "Stamped decal `{dname}` on 2D UV ({:.2}, {:.2})",
-                                                    uv.x, uv.y
+                                                    "Stamped decal `{dname}` — drag handles to move, resize, or rotate!"
+                                                );
+                                            }
+                                        }
+                                    }
+                                    ActiveTool::Shape if pri_click => {
+                                        let spec = self.current_shape_spec(self.brush.color);
+                                        let label = spec.kind.label();
+                                        if let Ok(img) = render_shape_spec_rgba(&spec, 1.0, 1024) {
+                                            self.project.push_undo_for_slot(active);
+                                            if let Some(slot) = self.project.slots.get_mut(active) {
+                                                let mut layer = SkinLayer::new_decal(
+                                                    format!("Shape: {label}"),
+                                                    label,
+                                                    img,
+                                                    [uv.x, uv.y],
+                                                );
+                                                if let SkinLayerKind::Decal { shape_spec, .. } =
+                                                    &mut layer.kind
+                                                {
+                                                    *shape_spec = Some(spec);
+                                                }
+                                                slot.layers.push(layer);
+                                                slot.active_layer = Some(slot.layers.len() - 1);
+                                                slot.recomposite();
+                                                self.show_transform_gizmo = true;
+                                                self.status_line = format!(
+                                                    "Inserted shape `{label}` — drag handles or edit Fill/Border!"
                                                 );
                                             }
                                         }
@@ -2853,6 +4565,7 @@ impl WtSkinCraftApp {
                                                         slot.active_layer =
                                                             Some(slot.layers.len() - 1);
                                                         slot.recomposite();
+                                                        self.show_transform_gizmo = true;
                                                         self.status_line = format!(
                                                             "Stamped vector text `{label}` on 2D UV ({:.2}, {:.2})",
                                                             uv.x, uv.y
@@ -2876,6 +4589,11 @@ impl WtSkinCraftApp {
                                 if let Some((start_uv, end_uv, use_sec)) = self.uv_shape_drag.take()
                                 {
                                     let b = self.brush_for_secondary(use_sec);
+                                    let shape_spec = if self.active_tool == ActiveTool::Shape {
+                                        Some(self.current_shape_spec(b.color))
+                                    } else {
+                                        None
+                                    };
                                     self.project.push_undo_for_slot(active);
                                     if let Some(slot) = self.project.slots.get_mut(active) {
                                         match self.active_tool {
@@ -2884,22 +4602,39 @@ impl WtSkinCraftApp {
                                                 self.status_line = "Drew straight 2D line".into();
                                             }
                                             ActiveTool::Shape => {
-                                                slot.draw_uv_shape(
-                                                    start_uv,
-                                                    end_uv,
-                                                    self.shape_kind,
-                                                    self.shape_filled,
-                                                    b,
-                                                );
-                                                self.status_line = format!(
-                                                    "Drew {} {}",
-                                                    if self.shape_filled {
-                                                        "filled"
-                                                    } else {
-                                                        "outlined"
-                                                    },
-                                                    self.shape_kind.label()
-                                                );
+                                                let w = (end_uv.x - start_uv.x).abs().max(0.05);
+                                                let h = (end_uv.y - start_uv.y).abs().max(0.05);
+                                                let cx = (start_uv.x + end_uv.x) * 0.5;
+                                                let cy = (start_uv.y + end_uv.y) * 0.5;
+                                                let spec = shape_spec.unwrap();
+                                                let label = spec.kind.label();
+                                                let aspect = (w / h).clamp(0.15, 6.5);
+                                                if let Ok(img) =
+                                                    render_shape_spec_rgba(&spec, aspect, 1024)
+                                                {
+                                                    let mut layer = SkinLayer::new_decal(
+                                                        format!("Shape: {label}"),
+                                                        label,
+                                                        img,
+                                                        [cx, cy],
+                                                    );
+                                                    if let SkinLayerKind::Decal {
+                                                        scale_uv,
+                                                        shape_spec,
+                                                        ..
+                                                    } = &mut layer.kind
+                                                    {
+                                                        *scale_uv = [w, h];
+                                                        *shape_spec = Some(spec);
+                                                    }
+                                                    slot.layers.push(layer);
+                                                    slot.active_layer = Some(slot.layers.len() - 1);
+                                                    slot.recomposite();
+                                                    self.show_transform_gizmo = true;
+                                                    self.status_line = format!(
+                                                        "Inserted `{label}` decal layer — drag handles or edit Fill/Border!"
+                                                    );
+                                                }
                                             }
                                             _ => {}
                                         }
@@ -2930,24 +4665,15 @@ impl WtSkinCraftApp {
                                 ActiveTool::Shape => {
                                     let r = egui::Rect::from_two_pos(p0, p1);
                                     let stroke = egui::Stroke::new(2.0, preview_col);
-                                    let fill = if self.shape_filled {
+                                    let fill = if self.shape_fill_mode != ShapeFillModeUi::None {
                                         egui::Color32::from_rgba_unmultiplied(
                                             rgb[0], rgb[1], rgb[2], 120,
                                         )
                                     } else {
                                         egui::Color32::TRANSPARENT
                                     };
-                                    match self.shape_kind {
-                                        ShapeKind::Rectangle => {
-                                            p2d.rect(
-                                                r,
-                                                0.0,
-                                                fill,
-                                                stroke,
-                                                egui::StrokeKind::Inside,
-                                            );
-                                        }
-                                        ShapeKind::Ellipse => {
+                                    match self.vector_shape_kind {
+                                        VectorShapeKind::Ellipse => {
                                             p2d.add(egui::Shape::Ellipse(
                                                 egui::epaint::EllipseShape {
                                                     center: r.center(),
@@ -2958,10 +4684,39 @@ impl WtSkinCraftApp {
                                                 },
                                             ));
                                         }
+                                        _ => {
+                                            p2d.rect(
+                                                r,
+                                                if self.vector_shape_kind
+                                                    == VectorShapeKind::RoundedRect
+                                                {
+                                                    8.0
+                                                } else {
+                                                    0.0
+                                                },
+                                                fill,
+                                                stroke,
+                                                egui::StrokeKind::Inside,
+                                            );
+                                        }
                                     }
                                 }
                                 _ => {}
                             }
+                        }
+
+                        // Draw interactive 2D UV Transform Gizmo overlay
+                        if let Some((_, _, corners, edges, center_sc, rot_sc, _, _, _, _, _)) =
+                            gizmo_2d_geo
+                        {
+                            let active_h = self
+                                .active_gizmo_drag
+                                .as_ref()
+                                .filter(|d| !d.is_3d)
+                                .map(|d| d.handle);
+                            draw_transform_gizmo(
+                                &p2d, corners, edges, center_sc, rot_sc, active_h,
+                            );
                         }
 
                         // Live Paint.NET brush/eraser cursor ring on 2D UV hover
@@ -3060,6 +4815,43 @@ impl eframe::App for WtSkinCraftApp {
         self.render_left_panel(ui);
         self.render_right_panel(ui);
         self.render_center_workspace(ui);
+        if let Some(outcome) = self.explorer.show(&ctx) {
+            match outcome {
+                ExplorerOutcome::LoadNewProject {
+                    model_name,
+                    wtveh_path,
+                } => {
+                    let mut proj = SkinProject::empty_preview();
+                    match proj.attach_vehicle_pack(&wtveh_path) {
+                        Ok(()) => {
+                            self.project = proj;
+                            self.viewport_sync.invalidate_all();
+                            self.uv_preview_cache = None;
+                            self.frame_camera();
+                            self.reset_uv_view();
+                            self.status_line = format!(
+                                "Started new skin project on `{model_name}` ({} tris)",
+                                self.project.mesh.triangle_count()
+                            );
+                        }
+                        Err(e) => {
+                            self.status_line = format!("Failed loading `{model_name}`: {e:#}");
+                        }
+                    }
+                }
+                ExplorerOutcome::AttachToCurrent {
+                    model_name,
+                    wtveh_path,
+                } => {
+                    self.attach_wtveh(&wtveh_path);
+                    self.status_line =
+                        format!("Attached `{model_name}` to `{}`", self.project.title);
+                }
+                ExplorerOutcome::Status(msg) => {
+                    self.status_line = msg;
+                }
+            }
+        }
         self.tick_demo_capture(&ctx);
     }
 }
@@ -3394,6 +5186,7 @@ fn main() -> eframe::Result<()> {
         tool: None,
         skin_dir: None,
         vehicle_path: None,
+        force_explorer: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -3453,6 +5246,8 @@ fn main() -> eframe::Result<()> {
             && let Some(path) = args.next()
         {
             startup.vehicle_path = Some(PathBuf::from(path));
+        } else if arg == "--explorer" {
+            startup.force_explorer = true;
         }
     }
 

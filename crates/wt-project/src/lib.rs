@@ -3,8 +3,13 @@
 //! X=0 symmetry, multi-variant `.blk` management, and `.wtskin` / `UserSkins/` export.
 
 pub mod bake;
+pub mod shape;
 pub mod text;
 pub use bake::{BakedMeshMaps, bake_slot_mesh_maps};
+pub use shape::{
+    ShapeBorderJoin, ShapeFillKind, ShapeImageFit, VectorShapeKind, VectorShapeSpec,
+    VectorShapeStyle, render_line_rgba, render_shape_rgba, render_shape_spec_rgba,
+};
 pub use text::{TextAlign, TextStyle, available_font_presets, render_text_rgba};
 
 use std::collections::{BTreeMap, HashMap};
@@ -194,6 +199,8 @@ pub enum SkinLayerKind {
         /// Optional glossiness/roughness override on sticker (e.g., glossy vinyl decal on matte paint).
         override_roughness: Option<u8>,
         override_metallic: Option<u8>,
+        /// Optional non-destructive vector shape spec for live fill/border editing & aspect re-rasterization.
+        shape_spec: Option<VectorShapeSpec>,
     },
     /// True 3D world-space frustum decal projection across UV seams & curved armor/wings.
     ProjectedDecal3D {
@@ -216,12 +223,16 @@ pub enum SkinLayerKind {
         angle_cutoff_deg: f32,
         /// In-plane rotation (degrees).
         rotation_deg: f32,
-        /// Simultaneously mirror projection across `X = 0` (left & right fuselage/turret sides).
+        /// Simultaneously mirror projection across vehicle symmetry plane (`Z = 0` on `.wtveh`, `X = 0` otherwise).
         mirror_x: bool,
+        /// When `true`, mirror across `Z = 0` (Dagor `.wtveh` left/right axis); otherwise `X = 0`.
+        mirror_axis_z: bool,
         /// Automatically set tank `_c` alpha to `0` (block camo) wherever decal alpha > 0.
         block_tank_camo: bool,
         override_roughness: Option<u8>,
         override_metallic: Option<u8>,
+        /// Optional non-destructive vector shape spec for live fill/border editing & aspect re-rasterization.
+        shape_spec: Option<VectorShapeSpec>,
     },
     /// Procedural camouflage fill layer (2D UV or seamless 3D world-space tri-planar).
     ProceduralCamo {
@@ -361,6 +372,7 @@ impl SkinLayer {
                 block_tank_camo: true,
                 override_roughness: None,
                 override_metallic: None,
+                shape_spec: None,
             },
         }
     }
@@ -395,13 +407,15 @@ impl SkinLayer {
                 right: right.to_array(),
                 up: up.to_array(),
                 size_m: [h * aspect, h],
-                depth_m: (h * 0.75).max(0.15),
-                angle_cutoff_deg: 72.0,
+                depth_m: (h * 0.28).clamp(0.14, 0.55),
+                angle_cutoff_deg: 64.0,
                 rotation_deg: 0.0,
                 mirror_x,
+                mirror_axis_z: false,
                 block_tank_camo: true,
                 override_roughness: None,
                 override_metallic: None,
+                shape_spec: None,
             },
         }
     }
@@ -436,6 +450,58 @@ impl SkinLayer {
                 block_tank_camo: kind == WeatheringKind::LowerHullMud,
             },
         }
+    }
+}
+
+/// Axis-aligned pixel rectangle `[x0..x1, y0..y1]` used for zero-lag partial recompositing
+/// and partial GPU texture/mipmap uploads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirtyRect {
+    pub x0: u32,
+    pub y0: u32,
+    pub x1: u32,
+    pub y1: u32,
+}
+
+impl DirtyRect {
+    #[inline]
+    pub fn new(x0: u32, y0: u32, x1: u32, y1: u32) -> Self {
+        Self { x0, y0, x1, y1 }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.x1 <= self.x0 || self.y1 <= self.y0
+    }
+
+    #[inline]
+    pub fn union(self, other: Self) -> Self {
+        if self.is_empty() {
+            other
+        } else if other.is_empty() {
+            self
+        } else {
+            Self {
+                x0: self.x0.min(other.x0),
+                y0: self.y0.min(other.y0),
+                x1: self.x1.max(other.x1),
+                y1: self.y1.max(other.y1),
+            }
+        }
+    }
+
+    #[inline]
+    pub fn clamp(self, w: u32, h: u32) -> Self {
+        let x0 = self.x0.min(w);
+        let y0 = self.y0.min(h);
+        let x1 = self.x1.min(w).max(x0);
+        let y1 = self.y1.min(h).max(y0);
+        Self { x0, y0, x1, y1 }
+    }
+
+    #[inline]
+    pub fn area(&self) -> u64 {
+        u64::from(self.x1.saturating_sub(self.x0)) * u64::from(self.y1.saturating_sub(self.y0))
     }
 }
 
@@ -481,6 +547,12 @@ pub struct TextureSlot {
     pub composited_normal_gl_rgba: Vec<u8>,
     /// Monotonically incremented whenever composited buffers change (triggers GPU upload).
     pub revision: u64,
+    /// Monotonically incremented only when roughness/metallic buffers change.
+    pub mr_revision: u64,
+    /// Monotonically incremented only when tangent-space normals are recomputed.
+    pub normal_revision: u64,
+    /// Bounded ring of `(revision, DirtyRect)` entries for incremental partial GPU/UV uploads.
+    pub dirty_history: Vec<(u64, DirtyRect)>,
 }
 
 impl TextureSlot {
@@ -551,9 +623,40 @@ impl TextureSlot {
             composited_mr_rgba: vec![0u8; px * 4],
             composited_normal_gl_rgba: vec![0u8; px * 4],
             revision: 0,
+            mr_revision: 0,
+            normal_revision: 0,
+            dirty_history: Vec::new(),
         };
         slot.recomposite();
         slot
+    }
+
+    /// Return the union of all dirty rects recorded for revisions `(prev_revision + 1)..=self.revision`.
+    /// Returns `None` if no changes occurred or if a full upload is required.
+    pub fn dirty_rect_since(&self, prev_revision: u64) -> Option<DirtyRect> {
+        if prev_revision >= self.revision || self.dirty_history.is_empty() {
+            return None;
+        }
+        let mut union: Option<DirtyRect> = None;
+        let mut expected = prev_revision + 1;
+        for &(rev, rect) in &self.dirty_history {
+            if rev < expected {
+                continue;
+            }
+            if rev != expected {
+                return None;
+            }
+            union = Some(match union {
+                Some(u) => u.union(rect),
+                None => rect,
+            });
+            expected += 1;
+        }
+        if expected == self.revision + 1 {
+            union
+        } else {
+            None
+        }
     }
 
     /// Re-evaluate the entire non-destructive layer stack into GPU-ready buffers.
@@ -708,6 +811,7 @@ impl TextureSlot {
                     angle_cutoff_deg,
                     rotation_deg,
                     mirror_x,
+                    mirror_axis_z,
                     block_tank_camo,
                     override_roughness,
                     override_metallic,
@@ -732,9 +836,17 @@ impl TextureSlot {
                     let inv_w = 1.0 / w as f32;
                     let inv_h = 1.0 / h as f32;
                     let mirror = *mirror_x;
+                    let axis_z = *mirror_axis_z;
                     let block = *block_tank_camo;
                     let ov_r = *override_roughness;
                     let ov_m = *override_metallic;
+                    let mirror_vec = |v: Vec3| -> Vec3 {
+                        if axis_z {
+                            Vec3::new(v.x, v.y, -v.z)
+                        } else {
+                            Vec3::new(-v.x, v.y, v.z)
+                        }
+                    };
 
                     let smoothstep = |edge0: f32, edge1: f32, x: f32| -> f32 {
                         if edge1 <= edge0 {
@@ -815,7 +927,7 @@ impl TextureSlot {
                                 if !mirror {
                                     return;
                                 }
-                                let fast_mp = Vec3::new(-fast_p.x, fast_p.y, fast_p.z);
+                                let fast_mp = mirror_vec(fast_p);
                                 if (fast_mp - orig).length_squared() > max_r_sq {
                                     return;
                                 }
@@ -829,8 +941,8 @@ impl TextureSlot {
                                 return;
                             }
                             if mirror {
-                                let mp = Vec3::new(-cwp.x, cwp.y, cwp.z);
-                                let mn = Vec3::new(-cwn.x, cwn.y, cwn.z);
+                                let mp = mirror_vec(cwp);
+                                let mn = mirror_vec(cwn);
                                 if !in_relaxed_frustum(cwp, cwn) && !in_relaxed_frustum(mp, mn) {
                                     return;
                                 }
@@ -848,8 +960,8 @@ impl TextureSlot {
                                 };
                                 let mut sp = eval_premul(wp, wn);
                                 if sp[3] < 1e-4 && mirror {
-                                    let mp = Vec3::new(-wp.x, wp.y, wp.z);
-                                    let mn = Vec3::new(-wn.x, wn.y, wn.z);
+                                    let mp = mirror_vec(wp);
+                                    let mn = mirror_vec(wn);
                                     sp = eval_premul(mp, mn);
                                 }
                                 acc[0] += sp[0];
@@ -1056,7 +1168,535 @@ impl TextureSlot {
                 dst[3] = 255;
             });
 
+        self.dirty_history.clear();
         self.revision = self.revision.wrapping_add(1);
+        self.mr_revision = self.mr_revision.wrapping_add(1);
+        self.normal_revision = self.normal_revision.wrapping_add(1);
+    }
+
+    /// Fast partial recomposite restricted strictly to `rect`, keeping normals untouched and
+    /// recording the dirty rect so the viewport and 2D UV preview only upload the changed region.
+    pub fn recomposite_rect(&mut self, rect: DirtyRect, mr_changed: bool) {
+        let w = self.width;
+        let h = self.height;
+        let r = rect.clamp(w, h);
+        if r.is_empty() {
+            return;
+        }
+        if r.area() * 2 >= u64::from(w) * u64::from(h) {
+            self.recomposite();
+            return;
+        }
+        let wu = w as usize;
+        let hu = h as usize;
+        let x0 = r.x0 as usize;
+        let y0 = r.y0 as usize;
+        let x1 = r.x1 as usize;
+        let y1 = r.y1 as usize;
+        let rw = x1 - x0;
+        let rh = y1 - y0;
+        let sub_px = rw * rh;
+
+        let mut albedo = vec![0u8; sub_px * 4];
+        let mut roughness = vec![0u8; sub_px];
+        let mut metallic = vec![0u8; sub_px];
+        for dy in 0..rh {
+            let sy = y0 + dy;
+            let src_start = sy * wu + x0;
+            let dst_start = dy * rw;
+            albedo[dst_start * 4..(dst_start + rw) * 4]
+                .copy_from_slice(&self.base_albedo_rgba[src_start * 4..(src_start + rw) * 4]);
+            roughness[dst_start..dst_start + rw]
+                .copy_from_slice(&self.base_roughness[src_start..src_start + rw]);
+            metallic[dst_start..dst_start + rw]
+                .copy_from_slice(&self.base_metallic[src_start..src_start + rw]);
+        }
+
+        let mut any_mr_layer = mr_changed;
+
+        for layer in &self.layers {
+            if !layer.visible || layer.opacity <= 0.001 {
+                continue;
+            }
+            let op = layer.opacity.clamp(0.0, 1.0);
+            let mode = layer.blend_mode;
+            match &layer.kind {
+                SkinLayerKind::Paint {
+                    color_rgba,
+                    roughness_ra,
+                    metallic_ma,
+                    camo_mask_ca,
+                } => {
+                    for dy in 0..rh {
+                        let sy = y0 + dy;
+                        let row_src = sy * wu + x0;
+                        let row_dst = dy * rw;
+                        for dx in 0..rw {
+                            let i = row_src + dx;
+                            let o = row_dst + dx;
+                            let src = &color_rgba[i * 4..i * 4 + 4];
+                            let a = (f32::from(src[3]) / 255.0) * op;
+                            if a > 0.0 {
+                                let dst_c = &mut albedo[o * 4..o * 4 + 4];
+                                for k in 0..3 {
+                                    dst_c[k] = blend_channel(mode, dst_c[k], src[k], a);
+                                }
+                            }
+                            let ra = (f32::from(roughness_ra[i * 2 + 1]) / 255.0) * op;
+                            if ra > 0.0 {
+                                let bg = f32::from(roughness[o]);
+                                let fg = f32::from(roughness_ra[i * 2]);
+                                roughness[o] = (bg + (fg - bg) * ra).round() as u8;
+                                any_mr_layer = true;
+                            }
+                            let ma = (f32::from(metallic_ma[i * 2 + 1]) / 255.0) * op;
+                            if ma > 0.0 {
+                                let bg = f32::from(metallic[o]);
+                                let fg = f32::from(metallic_ma[i * 2]);
+                                metallic[o] = (bg + (fg - bg) * ma).round() as u8;
+                                any_mr_layer = true;
+                            }
+                            let ca = (f32::from(camo_mask_ca[i * 2 + 1]) / 255.0) * op;
+                            if ca > 0.0 {
+                                let bg = f32::from(albedo[o * 4 + 3]);
+                                let fg = f32::from(camo_mask_ca[i * 2]);
+                                albedo[o * 4 + 3] = (bg + (fg - bg) * ca).round() as u8;
+                            }
+                        }
+                    }
+                }
+                SkinLayerKind::Decal {
+                    image,
+                    center_uv,
+                    scale_uv,
+                    rotation_deg,
+                    block_tank_camo,
+                    override_roughness,
+                    override_metallic,
+                    ..
+                } => {
+                    let sx = scale_uv[0].max(0.001);
+                    let sy = scale_uv[1].max(0.001);
+                    let rad = -rotation_deg.to_radians();
+                    let (sin_r, cos_r) = rad.sin_cos();
+                    let cx = center_uv[0];
+                    let cy = center_uv[1];
+                    let iw = image.width as f32;
+                    let ih = image.height as f32;
+
+                    let bound = (sx.hypot(sy) * 0.52).min(1.0);
+                    let bx0 = (((cx - bound).clamp(0.0, 1.0)) * wu as f32).floor() as usize;
+                    let bx1 = (((cx + bound).clamp(0.0, 1.0)) * wu as f32).ceil() as usize;
+                    let by0 = (((cy - bound).clamp(0.0, 1.0)) * hu as f32).floor() as usize;
+                    let by1 = (((cy + bound).clamp(0.0, 1.0)) * hu as f32).ceil() as usize;
+                    let ix0 = bx0.max(x0);
+                    let ix1 = bx1.min(x1);
+                    let iy0 = by0.max(y0);
+                    let iy1 = by1.min(y1);
+                    if ix0 >= ix1 || iy0 >= iy1 {
+                        continue;
+                    }
+                    let du = (iw / (sx * wu as f32)).max(0.0);
+                    let dv = (ih / (sy * hu as f32)).max(0.0);
+                    let use_supersample = du > 1.3 || dv > 1.3;
+
+                    for y in iy0..iy1 {
+                        let v = (y as f32 + 0.5) / hu as f32;
+                        let dy = v - cy;
+                        for x in ix0..ix1 {
+                            let u = (x as f32 + 0.5) / wu as f32;
+                            let dx = u - cx;
+                            let lx = (dx * cos_r - dy * sin_r) / sx + 0.5;
+                            let ly = (dx * sin_r + dy * cos_r) / sy + 0.5;
+                            if !(0.0..1.0).contains(&lx) || !(0.0..1.0).contains(&ly) {
+                                continue;
+                            }
+                            let sample = if use_supersample {
+                                sample_decal_supersampled(
+                                    image,
+                                    lx * iw - 0.5,
+                                    ly * ih - 0.5,
+                                    du,
+                                    dv,
+                                )
+                            } else {
+                                sample_bilinear_rgba(image, lx * iw - 0.5, ly * ih - 0.5)
+                            };
+                            let a = (f32::from(sample[3]) / 255.0) * op;
+                            if a <= 0.001 {
+                                continue;
+                            }
+                            let o = (y - y0) * rw + (x - x0);
+                            let dst = &mut albedo[o * 4..o * 4 + 4];
+                            for k in 0..3 {
+                                dst[k] = blend_channel(mode, dst[k], sample[k], a);
+                            }
+                            if *block_tank_camo {
+                                let bg = f32::from(dst[3]);
+                                dst[3] = (bg * (1.0 - a)).round() as u8;
+                            }
+                            if let Some(rv) = *override_roughness {
+                                let bg = f32::from(roughness[o]);
+                                roughness[o] = (bg + (f32::from(rv) - bg) * a).round() as u8;
+                                any_mr_layer = true;
+                            }
+                            if let Some(mv) = *override_metallic {
+                                let bg = f32::from(metallic[o]);
+                                metallic[o] = (bg + (f32::from(mv) - bg) * a).round() as u8;
+                                any_mr_layer = true;
+                            }
+                        }
+                    }
+                }
+                SkinLayerKind::ProjectedDecal3D {
+                    image,
+                    origin,
+                    normal,
+                    right,
+                    up,
+                    size_m,
+                    depth_m,
+                    angle_cutoff_deg,
+                    rotation_deg,
+                    mirror_x,
+                    mirror_axis_z,
+                    block_tank_camo,
+                    override_roughness,
+                    override_metallic,
+                    ..
+                } => {
+                    let Some(maps) = self.baked_maps.as_ref() else {
+                        continue;
+                    };
+                    let orig = Vec3::from_array(*origin);
+                    let nrm = Vec3::from_array(*normal).normalize_or(Vec3::Y);
+                    let r_axis = Vec3::from_array(*right).normalize_or(Vec3::X);
+                    let u_axis = Vec3::from_array(*up).normalize_or(Vec3::Y);
+                    let sx = size_m[0].max(0.01);
+                    let sy = size_m[1].max(0.01);
+                    let depth = (*depth_m).max(0.02);
+                    let min_dot = angle_cutoff_deg.clamp(5.0, 90.0).to_radians().cos();
+                    let angle_hi = (min_dot + 0.04).min(1.0);
+                    let depth_lo = depth * 0.96;
+                    let (sin_r, cos_r) = (-rotation_deg.to_radians()).sin_cos();
+                    let iw = image.width as f32;
+                    let ih = image.height as f32;
+                    let inv_w = 1.0 / wu as f32;
+                    let inv_h = 1.0 / hu as f32;
+                    let mirror = *mirror_x;
+                    let axis_z = *mirror_axis_z;
+                    let block = *block_tank_camo;
+                    let ov_r = *override_roughness;
+                    let ov_m = *override_metallic;
+                    let mirror_vec = |v: Vec3| -> Vec3 {
+                        if axis_z {
+                            Vec3::new(v.x, v.y, -v.z)
+                        } else {
+                            Vec3::new(-v.x, v.y, v.z)
+                        }
+                    };
+                    let smoothstep = |edge0: f32, edge1: f32, x: f32| -> f32 {
+                        if edge1 <= edge0 {
+                            return if x >= edge1 { 1.0 } else { 0.0 };
+                        }
+                        let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+                        t * t * (3.0 - 2.0 * t)
+                    };
+                    let eval_premul = |p: Vec3, n: Vec3| -> [f32; 4] {
+                        let nd = n.dot(nrm);
+                        if nd < min_dot {
+                            return [0.0; 4];
+                        }
+                        let rel = p - orig;
+                        let dz = rel.dot(nrm).abs();
+                        if dz > depth {
+                            return [0.0; 4];
+                        }
+                        let dx = rel.dot(r_axis);
+                        let dy = rel.dot(u_axis);
+                        let lx = (dx * cos_r - dy * sin_r) / sx + 0.5;
+                        let ly = -(dx * sin_r + dy * cos_r) / sy + 0.5;
+                        if !(0.0..1.0).contains(&lx) || !(0.0..1.0).contains(&ly) {
+                            return [0.0; 4];
+                        }
+                        let angle_fade = smoothstep(min_dot, angle_hi, nd);
+                        let depth_fade = 1.0 - smoothstep(depth_lo, depth, dz);
+                        let fade = angle_fade * depth_fade;
+                        if fade <= 1e-4 {
+                            return [0.0; 4];
+                        }
+                        let s = sample_bilinear_rgba(image, lx * iw - 0.5, ly * ih - 0.5);
+                        let a = (f32::from(s[3]) / 255.0) * fade;
+                        [
+                            f32::from(s[0]) * a,
+                            f32::from(s[1]) * a,
+                            f32::from(s[2]) * a,
+                            a,
+                        ]
+                    };
+                    let in_relaxed_frustum = |p: Vec3, n: Vec3| -> bool {
+                        let nd = n.dot(nrm);
+                        if nd < min_dot - 0.12 {
+                            return false;
+                        }
+                        let rel = p - orig;
+                        if rel.dot(nrm).abs() > depth * 1.15 {
+                            return false;
+                        }
+                        let dx = rel.dot(r_axis);
+                        let dy = rel.dot(u_axis);
+                        let lx = (dx * cos_r - dy * sin_r) / sx + 0.5;
+                        let ly = -(dx * sin_r + dy * cos_r) / sy + 0.5;
+                        (-0.08..=1.08).contains(&lx) && (-0.08..=1.08).contains(&ly)
+                    };
+                    let max_r = (sx * 0.55).hypot(sy * 0.55).hypot(depth * 1.15)
+                        + maps.seam_threshold * 1.5;
+                    let max_r_sq = max_r * max_r;
+                    const SUB_OFFSETS: [(f32, f32); 4] =
+                        [(-0.25, -0.25), (0.25, -0.25), (-0.25, 0.25), (0.25, 0.25)];
+
+                    for dy in 0..rh {
+                        let fy = (y0 + dy) as f32 + 0.5;
+                        let v = fy * inv_h;
+                        for dx in 0..rw {
+                            let fx = (x0 + dx) as f32 + 0.5;
+                            let u = fx * inv_w;
+                            let Some(fast_p) = maps.sample_world_fast(u, v) else {
+                                continue;
+                            };
+                            if (fast_p - orig).length_squared() > max_r_sq {
+                                if !mirror {
+                                    continue;
+                                }
+                                let fast_mp = mirror_vec(fast_p);
+                                if (fast_mp - orig).length_squared() > max_r_sq {
+                                    continue;
+                                }
+                            }
+                            let Some((cwp, cwn)) = maps.sample_world(u, v) else {
+                                continue;
+                            };
+                            if !mirror && !in_relaxed_frustum(cwp, cwn) {
+                                continue;
+                            }
+                            if mirror {
+                                let mp = mirror_vec(cwp);
+                                let mn = mirror_vec(cwn);
+                                if !in_relaxed_frustum(cwp, cwn) && !in_relaxed_frustum(mp, mn) {
+                                    continue;
+                                }
+                            }
+                            let mut acc = [0.0f32; 4];
+                            for (ox, oy) in SUB_OFFSETS {
+                                let Some((wp, wn)) =
+                                    maps.sample_world((fx + ox) * inv_w, (fy + oy) * inv_h)
+                                else {
+                                    continue;
+                                };
+                                let mut sp = eval_premul(wp, wn);
+                                if sp[3] < 1e-4 && mirror {
+                                    sp = eval_premul(mirror_vec(wp), mirror_vec(wn));
+                                }
+                                acc[0] += sp[0];
+                                acc[1] += sp[1];
+                                acc[2] += sp[2];
+                                acc[3] += sp[3];
+                            }
+                            let a = (acc[3] * 0.25) * op;
+                            if a <= 0.001 {
+                                continue;
+                            }
+                            let inv_a = 1.0 / acc[3].max(1e-5);
+                            let sample_rgb = [
+                                (acc[0] * inv_a).round().clamp(0.0, 255.0) as u8,
+                                (acc[1] * inv_a).round().clamp(0.0, 255.0) as u8,
+                                (acc[2] * inv_a).round().clamp(0.0, 255.0) as u8,
+                            ];
+                            let o = dy * rw + dx;
+                            let dst_c = &mut albedo[o * 4..o * 4 + 4];
+                            for k in 0..3 {
+                                dst_c[k] = blend_channel(mode, dst_c[k], sample_rgb[k], a);
+                            }
+                            if block {
+                                let bg = f32::from(dst_c[3]);
+                                dst_c[3] = (bg * (1.0 - a)).round() as u8;
+                            }
+                            if let Some(rv) = ov_r {
+                                let bg = f32::from(roughness[o]);
+                                roughness[o] = (bg + (f32::from(rv) - bg) * a).round() as u8;
+                                any_mr_layer = true;
+                            }
+                            if let Some(mv) = ov_m {
+                                let bg = f32::from(metallic[o]);
+                                metallic[o] = (bg + (f32::from(mv) - bg) * a).round() as u8;
+                                any_mr_layer = true;
+                            }
+                        }
+                    }
+                }
+                SkinLayerKind::ProceduralCamo {
+                    preset,
+                    scale,
+                    seed,
+                    block_tank_camo,
+                    triplanar_3d,
+                } => {
+                    let scale = (*scale).max(0.5);
+                    let seed = *seed;
+                    let preset = *preset;
+                    let block = *block_tank_camo;
+                    let maps_opt = if *triplanar_3d {
+                        self.baked_maps.as_ref()
+                    } else {
+                        None
+                    };
+                    for dy in 0..rh {
+                        let v = (y0 + dy) as f32 / hu as f32;
+                        for dx in 0..rw {
+                            let u = (x0 + dx) as f32 / wu as f32;
+                            let rgb = if let Some(maps) = maps_opt {
+                                if let Some((wp, wn)) = maps.sample_world(u, v) {
+                                    let an = wn.abs();
+                                    let (tx, ty) = if an.y >= an.x && an.y >= an.z {
+                                        (wp.x, wp.z)
+                                    } else if an.x >= an.z {
+                                        (wp.z, wp.y)
+                                    } else {
+                                        (wp.x, wp.y)
+                                    };
+                                    eval_camo_preset(
+                                        preset,
+                                        tx * scale * 0.35,
+                                        ty * scale * 0.35,
+                                        seed,
+                                    )
+                                } else {
+                                    eval_camo_preset(preset, u * scale, v * scale, seed)
+                                }
+                            } else {
+                                eval_camo_preset(preset, u * scale, v * scale, seed)
+                            };
+                            let o = dy * rw + dx;
+                            let dst = &mut albedo[o * 4..o * 4 + 4];
+                            for k in 0..3 {
+                                dst[k] = blend_channel(mode, dst[k], rgb[k], op);
+                            }
+                            if block {
+                                let bg = f32::from(dst[3]);
+                                dst[3] = (bg * (1.0 - op)).round() as u8;
+                            }
+                        }
+                    }
+                }
+                SkinLayerKind::SmartWeathering {
+                    kind,
+                    intensity,
+                    threshold,
+                    color,
+                    block_tank_camo,
+                } => {
+                    let Some(maps) = self.baked_maps.as_ref() else {
+                        continue;
+                    };
+                    let kind = *kind;
+                    let intensity = intensity.clamp(0.0, 2.0);
+                    let threshold = threshold.clamp(0.05, 0.95);
+                    let col = *color;
+                    let block = *block_tank_camo;
+                    for dy in 0..rh {
+                        let v = ((y0 + dy) as f32 + 0.5) / hu as f32;
+                        for dx in 0..rw {
+                            let u = ((x0 + dx) as f32 + 0.5) / wu as f32;
+                            let (ao, curv, height_n, up_n) = maps.sample_maps(u, v);
+                            let breakup = fbm(u * 24.0, v * 24.0, 777);
+                            let mask = match kind {
+                                WeatheringKind::EdgeMetalChipping => {
+                                    let edge = ((curv - threshold) / (1.0 - threshold).max(0.05))
+                                        .clamp(0.0, 1.0);
+                                    ((edge * (0.45 + breakup * 0.9)) * intensity).clamp(0.0, 1.0)
+                                }
+                                WeatheringKind::PanelCreviceGrime => {
+                                    let occ = (1.0 - ao - (1.0 - threshold) * 0.5)
+                                        / (1.0 - (1.0 - threshold) * 0.5).max(0.05);
+                                    (occ.clamp(0.0, 1.0) * (0.6 + breakup * 0.6) * intensity)
+                                        .clamp(0.0, 1.0)
+                                }
+                                WeatheringKind::LowerHullMud => {
+                                    let low = ((threshold - height_n) / threshold.max(0.05))
+                                        .clamp(0.0, 1.0);
+                                    let splatter = if breakup > 0.38 { 1.0 } else { breakup * 1.8 };
+                                    (low * splatter * intensity).clamp(0.0, 1.0)
+                                }
+                                WeatheringKind::TopDustSnow => {
+                                    let top = ((up_n - threshold * 0.6)
+                                        / (1.0 - threshold * 0.6).max(0.05))
+                                    .clamp(0.0, 1.0);
+                                    (top * (0.5 + breakup * 0.7) * intensity).clamp(0.0, 1.0)
+                                }
+                            };
+                            let a = (mask * op).clamp(0.0, 1.0);
+                            if a <= 0.002 {
+                                continue;
+                            }
+                            let o = dy * rw + dx;
+                            let dst_c = &mut albedo[o * 4..o * 4 + 4];
+                            for k in 0..3 {
+                                dst_c[k] = blend_channel(mode, dst_c[k], col[k], a);
+                            }
+                            if block {
+                                let bg = f32::from(dst_c[3]);
+                                dst_c[3] = (bg * (1.0 - a)).round() as u8;
+                            }
+                            match kind {
+                                WeatheringKind::EdgeMetalChipping => {
+                                    let bg_m = f32::from(metallic[o]);
+                                    metallic[o] = (bg_m + (235.0 - bg_m) * a).round() as u8;
+                                    let bg_r = f32::from(roughness[o]);
+                                    roughness[o] = (bg_r + (75.0 - bg_r) * a).round() as u8;
+                                }
+                                WeatheringKind::LowerHullMud
+                                | WeatheringKind::PanelCreviceGrime
+                                | WeatheringKind::TopDustSnow => {
+                                    let bg_r = f32::from(roughness[o]);
+                                    roughness[o] = (bg_r + (242.0 - bg_r) * a).round() as u8;
+                                    let bg_m = f32::from(metallic[o]);
+                                    metallic[o] = (bg_m * (1.0 - a)).round() as u8;
+                                }
+                            }
+                            any_mr_layer = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Write updated sub-rect back into flattened GPU buffers
+        for dy in 0..rh {
+            let sy = y0 + dy;
+            let dst_start = sy * wu + x0;
+            let src_start = dy * rw;
+            self.composited_albedo_rgba[dst_start * 4..(dst_start + rw) * 4]
+                .copy_from_slice(&albedo[src_start * 4..(src_start + rw) * 4]);
+            if any_mr_layer && self.composited_mr_rgba.len() >= wu * hu * 4 {
+                for dx in 0..rw {
+                    let s = src_start + dx;
+                    let d = (dst_start + dx) * 4;
+                    self.composited_mr_rgba[d] = 0;
+                    self.composited_mr_rgba[d + 1] = roughness[s];
+                    self.composited_mr_rgba[d + 2] = metallic[s];
+                    self.composited_mr_rgba[d + 3] = 255;
+                }
+            }
+        }
+
+        self.revision = self.revision.wrapping_add(1);
+        if any_mr_layer {
+            self.mr_revision = self.mr_revision.wrapping_add(1);
+        }
+        self.dirty_history.push((self.revision, r));
+        if self.dirty_history.len() > 32 {
+            self.dirty_history.remove(0);
+        }
     }
 
     fn ensure_active_paint_layer(&mut self) -> usize {
@@ -1086,7 +1726,7 @@ impl TextureSlot {
         uv: Vec2,
         brush: BrushSettings,
         erase: bool,
-    ) -> bool {
+    ) -> Option<DirtyRect> {
         let u = uv.x.rem_euclid(1.0);
         let v = uv.y.rem_euclid(1.0);
         let w = self.width as usize;
@@ -1099,7 +1739,7 @@ impl TextureSlot {
             camo_mask_ca,
         } = &mut self.layers[layer_idx].kind
         else {
-            return false;
+            return None;
         };
 
         let rx = (brush.radius_uv * w as f32).max(1.0);
@@ -1177,17 +1817,48 @@ impl TextureSlot {
                 changed = true;
             }
         }
-        changed
+        changed.then_some(DirtyRect::new(x0 as u32, y0 as u32, x1 as u32, y1 as u32))
+    }
+
+    /// Stamp an interpolated line of brush dabs onto `layer_idx` without recompositing yet,
+    /// returning the union [`DirtyRect`] touched.
+    pub fn stamp_uv_line_raw(
+        &mut self,
+        layer_idx: usize,
+        from: Vec2,
+        to: Vec2,
+        brush: BrushSettings,
+        erase: bool,
+    ) -> Option<DirtyRect> {
+        let dist = from.distance(to);
+        let max_dim = self.width.max(self.height).max(64) as f32;
+        let r_px = (brush.radius_uv * max_dim).max(1.0);
+        let step_px = (r_px * 0.25).max(1.0);
+        let steps = ((dist * max_dim / step_px).ceil() as usize).clamp(1, 4096);
+        let mut union: Option<DirtyRect> = None;
+        for s in 0..=steps {
+            let t = s as f32 / steps as f32;
+            let uv = from.lerp(to, t);
+            if let Some(d) = self.stamp_dab_internal(layer_idx, uv, brush, erase) {
+                union = Some(match union {
+                    Some(u) => u.union(d),
+                    None => d,
+                });
+            }
+        }
+        union
     }
 
     /// Paint a single circular PBR dab onto the active paint layer (creating one if needed).
     pub fn paint_uv_dab(&mut self, uv: Vec2, brush: BrushSettings) -> bool {
         let layer_idx = self.ensure_active_paint_layer();
-        let changed = self.stamp_dab_internal(layer_idx, uv, brush, false);
-        if changed {
-            self.recomposite();
+        if let Some(dirty) = self.stamp_dab_internal(layer_idx, uv, brush, false) {
+            let mr_changed = brush.paint_roughness || brush.paint_metallic;
+            self.recomposite_rect(dirty, mr_changed);
+            true
+        } else {
+            false
         }
-        changed
     }
 
     /// Erase paint from the active Paint layer back toward transparent (Paint.NET Eraser tool).
@@ -1200,11 +1871,12 @@ impl TextureSlot {
         }) else {
             return false;
         };
-        let changed = self.stamp_dab_internal(layer_idx, uv, brush, true);
-        if changed {
-            self.recomposite();
+        if let Some(dirty) = self.stamp_dab_internal(layer_idx, uv, brush, true) {
+            self.recomposite_rect(dirty, true);
+            true
+        } else {
+            false
         }
-        changed
     }
 
     /// Draw a smooth interpolated stroke or straight line between two UV points (Paint.NET Line & smooth Brush).
@@ -1229,19 +1901,13 @@ impl TextureSlot {
             self.ensure_active_paint_layer()
         };
 
-        let dist = from.distance(to);
-        let step = (brush.radius_uv * 0.25).max(0.001);
-        let steps = ((dist / step).ceil() as usize).clamp(1, 512);
-        let mut changed = false;
-        for s in 0..=steps {
-            let t = s as f32 / steps as f32;
-            let uv = from.lerp(to, t);
-            changed |= self.stamp_dab_internal(layer_idx, uv, brush, erase);
+        if let Some(dirty) = self.stamp_uv_line_raw(layer_idx, from, to, brush, erase) {
+            let mr_changed = erase || brush.paint_roughness || brush.paint_metallic;
+            self.recomposite_rect(dirty, mr_changed);
+            true
+        } else {
+            false
         }
-        if changed {
-            self.recomposite();
-        }
-        changed
     }
 
     /// Sample the composited RGB color at a UV coordinate (Paint.NET Color Picker / Eyedropper).
@@ -1535,9 +2201,7 @@ const MAX_UNDO_HISTORY: usize = 20;
 
 #[derive(Debug, Clone)]
 struct UndoEntry {
-    slot_index: usize,
-    layers: Vec<SkinLayer>,
-    active_layer: Option<usize>,
+    slots: Vec<(usize, Vec<SkinLayer>, Option<usize>)>,
 }
 
 /// Complete War Thunder Skin Studio project.
@@ -1806,7 +2470,19 @@ impl SkinProject {
                 if is_hidden_fx_material(mat) {
                     continue;
                 }
-                let dedup_key = (mat.color_key.clone(), mat.pbr_key.clone());
+                let color_base = mat.color_key.as_deref().map(|k| {
+                    k.split("__")
+                        .next()
+                        .unwrap_or(k)
+                        .split('+')
+                        .next()
+                        .unwrap_or(k)
+                        .to_string()
+                });
+                let dedup_key = (
+                    color_base.as_deref().map(str::to_ascii_lowercase),
+                    mat.pbr_key.as_deref().map(str::to_ascii_lowercase),
+                );
                 if let Some(&existing_idx) = stock_dedup.get(&dedup_key) {
                     mat_to_slot[mat.index] = Some(existing_idx);
                     continue;
@@ -1825,27 +2501,44 @@ impl SkinProject {
                     continue;
                 }
 
-                let is_primary = matches!(
-                    mat.part,
-                    VehiclePart::Body | VehiclePart::Turret | VehiclePart::Gun
-                ) || mat
-                    .color_key
-                    .as_deref()
-                    .is_some_and(|k| k.to_ascii_lowercase().starts_with(&model_lower))
-                    || mat
-                        .pbr_key
-                        .as_deref()
-                        .is_some_and(|k| k.to_ascii_lowercase().starts_with(&model_lower));
+                let key_is_accessory = |k: &str| {
+                    let lk = k.to_ascii_lowercase();
+                    [
+                        "_pylon",
+                        "_flare",
+                        "_adapter",
+                        "_seat",
+                        "_cockpit",
+                        "_inside",
+                        "_interior",
+                        "_gear",
+                        "_wheel",
+                        "_glass",
+                        "rifled_barrel",
+                        "mg_",
+                        "track",
+                    ]
+                    .iter()
+                    .any(|tok| lk.contains(tok))
+                };
+                let is_acc = color_base.as_deref().is_some_and(key_is_accessory)
+                    || mat.pbr_key.as_deref().is_some_and(key_is_accessory);
+                let is_primary = !is_acc
+                    && if self.vehicle_kind == SkinVehicleKind::Tank {
+                        matches!(
+                            mat.part,
+                            VehiclePart::Body | VehiclePart::Turret | VehiclePart::Gun
+                        )
+                    } else {
+                        mat.part == VehiclePart::Airframe
+                            && (color_base
+                                .as_deref()
+                                .is_some_and(|k| k.to_ascii_lowercase().starts_with(&model_lower))
+                                || mat.pbr_key.as_deref().is_some_and(|k| {
+                                    k.to_ascii_lowercase().starts_with(&model_lower)
+                                }))
+                    };
 
-                let color_base = mat.color_key.as_deref().map(|k| {
-                    k.split("__")
-                        .next()
-                        .unwrap_or(k)
-                        .split('+')
-                        .next()
-                        .unwrap_or(k)
-                        .to_string()
-                });
                 let c_name = if is_primary {
                     color_base.as_ref().map(|k| format!("{k}.dds"))
                 } else {
@@ -2183,14 +2876,25 @@ impl SkinProject {
 
     /// Record an undo checkpoint for the given slot before a destructive/authoring edit.
     pub fn push_undo_for_slot(&mut self, slot_index: usize) {
-        let Some(slot) = self.slots.get(slot_index) else {
+        self.push_undo_for_slots(&[slot_index]);
+    }
+
+    /// Record an atomic undo checkpoint spanning multiple slots (e.g., linked cross-part 3D decals).
+    pub fn push_undo_for_slots(&mut self, slot_indices: &[usize]) {
+        let mut snapshots = Vec::with_capacity(slot_indices.len());
+        let mut seen = std::collections::BTreeSet::new();
+        for &slot_index in slot_indices {
+            if !seen.insert(slot_index) {
+                continue;
+            }
+            if let Some(slot) = self.slots.get(slot_index) {
+                snapshots.push((slot_index, slot.layers.clone(), slot.active_layer));
+            }
+        }
+        if snapshots.is_empty() {
             return;
-        };
-        self.undo_stack.push(UndoEntry {
-            slot_index,
-            layers: slot.layers.clone(),
-            active_layer: slot.active_layer,
-        });
+        }
+        self.undo_stack.push(UndoEntry { slots: snapshots });
         if self.undo_stack.len() > MAX_UNDO_HISTORY {
             self.undo_stack.remove(0);
         }
@@ -2209,15 +2913,19 @@ impl SkinProject {
         let Some(entry) = self.undo_stack.pop() else {
             return false;
         };
-        let Some(slot) = self.slots.get_mut(entry.slot_index) else {
+        let mut redo_slots = Vec::with_capacity(entry.slots.len());
+        for (slot_index, layers, active_layer) in entry.slots {
+            if let Some(slot) = self.slots.get_mut(slot_index) {
+                let prev_layers = std::mem::replace(&mut slot.layers, layers);
+                let prev_active = std::mem::replace(&mut slot.active_layer, active_layer);
+                slot.recomposite();
+                redo_slots.push((slot_index, prev_layers, prev_active));
+            }
+        }
+        if redo_slots.is_empty() {
             return false;
-        };
-        self.redo_stack.push(UndoEntry {
-            slot_index: entry.slot_index,
-            layers: std::mem::replace(&mut slot.layers, entry.layers),
-            active_layer: std::mem::replace(&mut slot.active_layer, entry.active_layer),
-        });
-        slot.recomposite();
+        }
+        self.redo_stack.push(UndoEntry { slots: redo_slots });
         true
     }
 
@@ -2225,15 +2933,19 @@ impl SkinProject {
         let Some(entry) = self.redo_stack.pop() else {
             return false;
         };
-        let Some(slot) = self.slots.get_mut(entry.slot_index) else {
+        let mut undo_slots = Vec::with_capacity(entry.slots.len());
+        for (slot_index, layers, active_layer) in entry.slots {
+            if let Some(slot) = self.slots.get_mut(slot_index) {
+                let prev_layers = std::mem::replace(&mut slot.layers, layers);
+                let prev_active = std::mem::replace(&mut slot.active_layer, active_layer);
+                slot.recomposite();
+                undo_slots.push((slot_index, prev_layers, prev_active));
+            }
+        }
+        if undo_slots.is_empty() {
             return false;
-        };
-        self.undo_stack.push(UndoEntry {
-            slot_index: entry.slot_index,
-            layers: std::mem::replace(&mut slot.layers, entry.layers),
-            active_layer: std::mem::replace(&mut slot.active_layer, entry.active_layer),
-        });
-        slot.recomposite();
+        }
+        self.undo_stack.push(UndoEntry { slots: undo_slots });
         true
     }
 
@@ -2301,7 +3013,7 @@ impl SkinProject {
         span_all_parts: bool,
         recomposite_now: bool,
     ) -> Option<Vec<usize>> {
-        let (hit_slot, pos, nrm, _) = self.pick_3d(ray)?;
+        let (hit_slot, pos, nrm, _) = self.pick_3d_stable(ray)?;
 
         // Collect target slots: either just the clicked part, or every bound painted vehicle part
         let target_slots: Vec<usize> =
@@ -2338,9 +3050,10 @@ impl SkinProject {
         let (lo, hi) = self.mesh.bounds();
         let default_size = ((hi - lo).length() * 0.22).max(0.15);
         let shared_img = Arc::new(image);
+        let mirror_axis_z = self.vehicle_pack.is_some();
 
+        self.push_undo_for_slots(&target_slots);
         for &slot_idx in &target_slots {
-            self.push_undo_for_slot(slot_idx);
             let mut layer = SkinLayer::new_projected_decal_3d(
                 if group_id.is_some() {
                     format!("3D Decal (Linked): {name}")
@@ -2360,10 +3073,13 @@ impl SkinProject {
                 group_id,
             );
             if let SkinLayerKind::ProjectedDecal3D {
-                image: img_slot, ..
+                image: img_slot,
+                mirror_axis_z: axis_slot,
+                ..
             } = &mut layer.kind
             {
                 *img_slot = Arc::clone(&shared_img);
+                *axis_slot = mirror_axis_z;
             }
             if let Some(slot) = self.slots.get_mut(slot_idx) {
                 slot.layers.push(layer);
@@ -2374,6 +3090,139 @@ impl SkinProject {
             }
         }
         self.active_slot = hit_slot;
+        Some(target_slots)
+    }
+
+    /// Compute orthonormal `(right, up)` tangent basis on a decal plane for a surface `normal`.
+    pub fn recompute_decal_basis(normal: Vec3) -> ([f32; 3], [f32; 3]) {
+        let n = normal.normalize_or(Vec3::Y);
+        let ref_up = if n.y.abs() < 0.92 { Vec3::Y } else { Vec3::Z };
+        let right = ref_up.cross(n).normalize_or(Vec3::X);
+        let up = n.cross(right).normalize_or(Vec3::Y);
+        (right.to_array(), up.to_array())
+    }
+
+    /// Project a crisp vector line/stripe between two 3D surface hits as a movable/resizable
+    /// non-destructive `ProjectedDecal3D` layer (seam-free across curved armor & wings).
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_line_3d(
+        &mut self,
+        start_hit: (usize, Vec3, Vec3),
+        end_hit: (usize, Vec3, Vec3),
+        thickness_m: f32,
+        color: [u8; 4],
+        outline_color: [u8; 4],
+        outline_width_px: f32,
+        round_caps: bool,
+        mirror_x: bool,
+        span_all_parts: bool,
+    ) -> Option<Vec<usize>> {
+        let (s_slot, p0, n0) = start_hit;
+        let (e_slot, p1, n1) = end_hit;
+        let delta = p1 - p0;
+        let len = delta.length().max(0.02);
+        let thick = thickness_m.clamp(0.015, 2.0);
+        let mid = (p0 + p1) * 0.5;
+        let avg_n = (n0 + n1).normalize_or(n0).normalize_or(Vec3::Y);
+        let right = (delta - avg_n * delta.dot(avg_n)).normalize_or(delta.normalize_or(Vec3::X));
+        let up = avg_n.cross(right).normalize_or(Vec3::Y);
+        let normal = right.cross(up).normalize_or(avg_n);
+
+        let total_len = len + thick;
+        let aspect = (total_len / thick).clamp(1.0, 24.0);
+        let line_w = 1024u32;
+        let line_h_px = ((line_w as f32 / aspect).round()).clamp(40.0, 320.0);
+        let img = render_line_rgba(
+            line_w,
+            (line_h_px - 16.0).max(16.0),
+            color,
+            outline_color,
+            outline_width_px,
+            round_caps,
+        )
+        .ok()?;
+        let tex_h_ratio = img.height as f32 / img.width.max(1) as f32;
+        let display_h = (total_len * tex_h_ratio).max(thick);
+
+        let target_slots: Vec<usize> =
+            if span_all_parts {
+                let mut set = std::collections::BTreeSet::new();
+                set.insert(s_slot);
+                set.insert(e_slot);
+                for slot_idx in self.material_to_slot.iter().flatten().copied() {
+                    if self.slots.get(slot_idx).is_some_and(|s| {
+                        !s.is_stock_accessory && s.role == TextureRole::AlbedoColor
+                    }) {
+                        set.insert(slot_idx);
+                    }
+                }
+                set.into_iter().collect()
+            } else {
+                let mut v = vec![s_slot];
+                if e_slot != s_slot {
+                    v.push(e_slot);
+                }
+                v
+            };
+
+        let any_missing_bake = target_slots
+            .iter()
+            .any(|&idx| self.slots.get(idx).is_some_and(|s| s.baked_maps.is_none()));
+        if any_missing_bake {
+            self.bake_all_slot_maps(1024, 8);
+        }
+
+        let group_id = if target_slots.len() > 1 {
+            let id = self.next_decal_group_id;
+            self.next_decal_group_id = self.next_decal_group_id.wrapping_add(1).max(1);
+            Some(id)
+        } else {
+            None
+        };
+
+        let shared_img = Arc::new(img);
+        let mirror_axis_z = self.vehicle_pack.is_some();
+        let depth_m = (len * 0.35).clamp(0.45, 2.5);
+        let block_tank_camo = self.vehicle_kind == SkinVehicleKind::Tank;
+
+        self.push_undo_for_slots(&target_slots);
+        for &slot_idx in &target_slots {
+            let layer = SkinLayer {
+                name: if group_id.is_some() {
+                    "3D Line (Linked)".to_string()
+                } else {
+                    "3D Line".to_string()
+                },
+                visible: true,
+                opacity: 1.0,
+                blend_mode: LayerBlendMode::Normal,
+                kind: SkinLayerKind::ProjectedDecal3D {
+                    group_id,
+                    source_name: "line".to_string(),
+                    image: Arc::clone(&shared_img),
+                    origin: mid.to_array(),
+                    normal: normal.to_array(),
+                    right: right.to_array(),
+                    up: up.to_array(),
+                    size_m: [total_len, display_h],
+                    depth_m,
+                    angle_cutoff_deg: 75.0,
+                    rotation_deg: 0.0,
+                    mirror_x,
+                    mirror_axis_z,
+                    block_tank_camo,
+                    override_roughness: None,
+                    override_metallic: None,
+                    shape_spec: None,
+                },
+            };
+            if let Some(slot) = self.slots.get_mut(slot_idx) {
+                slot.layers.push(layer);
+                slot.active_layer = Some(slot.layers.len() - 1);
+                slot.recomposite();
+            }
+        }
+        self.active_slot = s_slot;
         Some(target_slots)
     }
 
@@ -2389,14 +3238,21 @@ impl SkinProject {
         };
         let SkinLayerKind::ProjectedDecal3D {
             group_id: Some(gid),
+            image,
+            origin,
+            normal,
+            right,
+            up,
             size_m,
             depth_m,
             angle_cutoff_deg,
             rotation_deg,
             mirror_x,
+            mirror_axis_z,
             block_tank_camo,
             override_roughness,
             override_metallic,
+            shape_spec,
             ..
         } = &src_layer.kind
         else {
@@ -2406,14 +3262,22 @@ impl SkinProject {
         let gid = *gid;
         let visible = src_layer.visible;
         let opacity = src_layer.opacity;
+        let blend_mode = src_layer.blend_mode;
+        let image = Arc::clone(image);
+        let origin = *origin;
+        let normal = *normal;
+        let right = *right;
+        let up = *up;
         let size_m = *size_m;
         let depth_m = *depth_m;
         let angle_cutoff_deg = *angle_cutoff_deg;
         let rotation_deg = *rotation_deg;
         let mirror_x = *mirror_x;
+        let mirror_axis_z = *mirror_axis_z;
         let block_tank_camo = *block_tank_camo;
         let override_roughness = *override_roughness;
         let override_metallic = *override_metallic;
+        let shape_spec = shape_spec.clone();
 
         for (idx, slot) in self.slots.iter_mut().enumerate() {
             if idx == source_slot_idx {
@@ -2423,28 +3287,43 @@ impl SkinProject {
             for layer in &mut slot.layers {
                 if let SkinLayerKind::ProjectedDecal3D {
                     group_id: Some(other_gid),
+                    image: o_image,
+                    origin: o_origin,
+                    normal: o_normal,
+                    right: o_right,
+                    up: o_up,
                     size_m: o_size,
                     depth_m: o_depth,
                     angle_cutoff_deg: o_angle,
                     rotation_deg: o_rot,
                     mirror_x: o_mirror,
+                    mirror_axis_z: o_axis_z,
                     block_tank_camo: o_block,
                     override_roughness: o_r,
                     override_metallic: o_m,
+                    shape_spec: o_spec,
                     ..
                 } = &mut layer.kind
                 {
                     if *other_gid == gid {
                         layer.visible = visible;
                         layer.opacity = opacity;
+                        layer.blend_mode = blend_mode;
+                        *o_image = Arc::clone(&image);
+                        *o_origin = origin;
+                        *o_normal = normal;
+                        *o_right = right;
+                        *o_up = up;
                         *o_size = size_m;
                         *o_depth = depth_m;
                         *o_angle = angle_cutoff_deg;
                         *o_rot = rotation_deg;
                         *o_mirror = mirror_x;
+                        *o_axis_z = mirror_axis_z;
                         *o_block = block_tank_camo;
                         *o_r = override_roughness;
                         *o_m = override_metallic;
+                        *o_spec = shape_spec.clone();
                         changed = true;
                     }
                 }
@@ -2453,6 +3332,64 @@ impl SkinProject {
                 slot.recomposite();
             }
         }
+    }
+
+    /// Re-rasterize a non-destructive vector shape layer at its current aspect ratio and sync linked siblings.
+    pub fn rerasterize_shape_layer(&mut self, slot_idx: usize, layer_idx: usize) -> bool {
+        let Some(layer) = self
+            .slots
+            .get(slot_idx)
+            .and_then(|s| s.layers.get(layer_idx))
+        else {
+            return false;
+        };
+        let (spec, aspect, is_3d) = match &layer.kind {
+            SkinLayerKind::Decal {
+                scale_uv,
+                shape_spec: Some(spec),
+                ..
+            } => (
+                spec.clone(),
+                (scale_uv[0] / scale_uv[1].max(0.001)).clamp(0.15, 6.5),
+                false,
+            ),
+            SkinLayerKind::ProjectedDecal3D {
+                size_m,
+                shape_spec: Some(spec),
+                ..
+            } => (
+                spec.clone(),
+                (size_m[0] / size_m[1].max(0.001)).clamp(0.15, 6.5),
+                true,
+            ),
+            _ => return false,
+        };
+        let Ok(tex) = render_shape_spec_rgba(&spec, aspect, 1024) else {
+            return false;
+        };
+        let shared = Arc::new(tex);
+        let label = spec.kind.label();
+        if let Some(slot) = self.slots.get_mut(slot_idx)
+            && let Some(layer) = slot.layers.get_mut(layer_idx)
+        {
+            match &mut layer.kind {
+                SkinLayerKind::Decal {
+                    image, source_name, ..
+                }
+                | SkinLayerKind::ProjectedDecal3D {
+                    image, source_name, ..
+                } => {
+                    *image = Arc::clone(&shared);
+                    *source_name = label.to_string();
+                }
+                _ => return false,
+            }
+            slot.recomposite();
+        }
+        if is_3d {
+            self.sync_linked_decal_group(slot_idx, layer_idx);
+        }
+        true
     }
 
     /// Remove a layer from `slot_idx`; if it belongs to a linked cross-part 3D decal group, also
@@ -2467,7 +3404,32 @@ impl SkinProject {
                 _ => None,
             });
 
-        self.push_undo_for_slot(slot_idx);
+        let undo_slots: Vec<usize> = if let Some(gid) = linked_gid {
+            self.slots
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| {
+                    if i == slot_idx
+                        || s.layers.iter().any(|l| {
+                            matches!(
+                                &l.kind,
+                                SkinLayerKind::ProjectedDecal3D {
+                                    group_id: Some(other),
+                                    ..
+                                } if *other == gid
+                            )
+                        })
+                    {
+                        Some(i)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        } else {
+            vec![slot_idx]
+        };
+        self.push_undo_for_slots(&undo_slots);
         if let Some(slot) = self.slots.get_mut(slot_idx) {
             if layer_idx < slot.layers.len() {
                 slot.layers.remove(layer_idx);
@@ -2544,6 +3506,74 @@ impl SkinProject {
             .get(mat_idx)
             .and_then(|&s| s)
             .unwrap_or(self.active_slot);
+        Some((slot_idx, pos, nrm, uv))
+    }
+
+    /// Raycast into the 3D mesh, stabilizing the surface normal if the click grazed a tiny
+    /// bolt/rivet/bevel triangle (`area < 0.004 m^2`) so decals & shapes lie flat on armor/wings.
+    pub fn pick_3d_stable(&self, ray: Ray) -> Option<(usize, Vec3, Vec3, Vec2)> {
+        let hit = self.bvh.closest(ray.origin, ray.dir, f32::MAX)?;
+        let tri = self.mesh.tri(hit.tri as usize)?;
+        let p0 = self.mesh.positions[tri[0]];
+        let p1 = self.mesh.positions[tri[1]];
+        let p2 = self.mesh.positions[tri[2]];
+        let w = 1.0 - hit.u - hit.v;
+        let pos = p0 * w + p1 * hit.u + p2 * hit.v;
+        let mut nrm = (self.mesh.normals[tri[0]] * w
+            + self.mesh.normals[tri[1]] * hit.u
+            + self.mesh.normals[tri[2]] * hit.v)
+            .normalize_or(Vec3::Y);
+        let uv = self.mesh.uvs[tri[0]] * w
+            + self.mesh.uvs[tri[1]] * hit.u
+            + self.mesh.uvs[tri[2]] * hit.v;
+        let mat_idx = self.mesh.material_of(hit.tri as usize).unwrap_or(0);
+        let slot_idx = self
+            .material_to_slot
+            .get(mat_idx)
+            .and_then(|&s| s)
+            .unwrap_or(self.active_slot);
+
+        let mut best_area = 0.5 * (p1 - p0).cross(p2 - p0).length();
+        if best_area < 0.004 {
+            let dir = ray.dir.normalize_or(Vec3::NEG_Z);
+            let helper = if dir.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+            let t = dir.cross(helper).normalize_or(Vec3::X);
+            let b = dir.cross(t).normalize_or(Vec3::Y);
+            for offset in [t * 0.025, -t * 0.025, b * 0.025, -b * 0.025] {
+                let probe_origin = ray.origin + offset;
+                let Some(ph) = self.bvh.closest(probe_origin, dir, f32::MAX) else {
+                    continue;
+                };
+                let Some(ptri) = self.mesh.tri(ph.tri as usize) else {
+                    continue;
+                };
+                let pmat = self.mesh.material_of(ph.tri as usize).unwrap_or(0);
+                let pslot = self
+                    .material_to_slot
+                    .get(pmat)
+                    .and_then(|&s| s)
+                    .unwrap_or(self.active_slot);
+                if pslot != slot_idx {
+                    continue;
+                }
+                let q0 = self.mesh.positions[ptri[0]];
+                let q1 = self.mesh.positions[ptri[1]];
+                let q2 = self.mesh.positions[ptri[2]];
+                let pw = 1.0 - ph.u - ph.v;
+                let ppos = q0 * pw + q1 * ph.u + q2 * ph.v;
+                if (ppos - pos).length() > 0.15 {
+                    continue;
+                }
+                let area = 0.5 * (q1 - q0).cross(q2 - q0).length();
+                if area > best_area {
+                    best_area = area;
+                    nrm = (self.mesh.normals[ptri[0]] * pw
+                        + self.mesh.normals[ptri[1]] * ph.u
+                        + self.mesh.normals[ptri[2]] * ph.v)
+                        .normalize_or(nrm);
+                }
+            }
+        }
         Some((slot_idx, pos, nrm, uv))
     }
 
@@ -2687,54 +3717,143 @@ impl SkinProject {
         true
     }
 
-    /// Paint in 3D via raycast, optionally mirroring symmetrically across `X = 0` (wings/turrets).
-    pub fn paint_3d(&mut self, ray: Ray, brush: BrushSettings) -> bool {
-        let Some((slot_idx, pos, nrm, uv)) = self.pick_3d(ray) else {
-            return false;
-        };
-        let mut changed = false;
-        if let Some(slot) = self.slots.get_mut(slot_idx) {
-            changed |= slot.paint_uv_dab(uv, brush);
+    fn mirror_point_and_normal(&self, pos: Vec3, nrm: Vec3) -> (Vec3, Vec3) {
+        if self.vehicle_pack.is_some() {
+            // Dagor Engine `.wtveh` models use +X forward, +Y up, ±Z left/right symmetry
+            (
+                Vec3::new(pos.x, pos.y, -pos.z),
+                Vec3::new(nrm.x, nrm.y, -nrm.z).normalize_or(Vec3::Y),
+            )
+        } else {
+            (
+                Vec3::new(-pos.x, pos.y, pos.z),
+                Vec3::new(-nrm.x, nrm.y, nrm.z).normalize_or(Vec3::Y),
+            )
         }
-        if brush.symmetry_x {
-            let mirror_pos = Vec3::new(-pos.x, pos.y, pos.z);
-            let mirror_nrm = Vec3::new(-nrm.x, nrm.y, nrm.z).normalize_or(Vec3::Y);
-            let mirror_ray = Ray {
-                origin: mirror_pos + mirror_nrm * 0.25,
-                dir: -mirror_nrm,
-            };
-            if let Some((m_slot, _, _, m_uv)) = self.pick_3d(mirror_ray)
-                && let Some(slot) = self.slots.get_mut(m_slot)
-            {
-                changed |= slot.paint_uv_dab(m_uv, brush);
-            }
-        }
-        changed
     }
 
-    /// Erase paint in 3D via raycast (Paint.NET Eraser on 3D model, with X-symmetry support).
-    pub fn erase_3d(&mut self, ray: Ray, brush: BrushSettings) -> bool {
-        let Some((slot_idx, pos, nrm, uv)) = self.pick_3d(ray) else {
-            return false;
+    /// Paint or erase a continuous 3D stroke segment with dirty-rect partial recompositing
+    /// (at most once per touched slot) and automatic ray subdivision across UV seams & parts.
+    pub fn paint_3d_stroke(
+        &mut self,
+        from_ray: Option<Ray>,
+        to_ray: Ray,
+        prev_primary: Option<(usize, Vec2)>,
+        prev_mirror: Option<(usize, Vec2)>,
+        brush: BrushSettings,
+        erase: bool,
+    ) -> (bool, Option<(usize, Vec2)>, Option<(usize, Vec2)>) {
+        let mut dirty_slots: Vec<(usize, DirtyRect)> = Vec::new();
+        let mut add_dirty = |slot_idx: usize, d: DirtyRect| {
+            if let Some((_, existing)) = dirty_slots.iter_mut().find(|(s, _)| *s == slot_idx) {
+                *existing = existing.union(d);
+            } else {
+                dirty_slots.push((slot_idx, d));
+            }
         };
-        let mut changed = false;
-        if let Some(slot) = self.slots.get_mut(slot_idx) {
-            changed |= slot.erase_uv_dab(uv, brush);
+
+        let target_layer_for = |slot: &mut TextureSlot| -> Option<usize> {
+            if erase {
+                slot.active_layer.filter(|&i| {
+                    matches!(
+                        slot.layers.get(i).map(|l| &l.kind),
+                        Some(SkinLayerKind::Paint { .. })
+                    )
+                })
+            } else {
+                Some(slot.ensure_active_paint_layer())
+            }
+        };
+
+        let Some((hit_slot, hit_pos, hit_nrm, hit_uv)) = self.pick_3d(to_ray) else {
+            return (false, None, None);
+        };
+
+        // Stamp primary stroke (connecting previous UV directly when on same island, or subdividing rays across seams)
+        let same_island =
+            prev_primary.is_some_and(|(ps, puv)| ps == hit_slot && puv.distance(hit_uv) < 0.14);
+        if same_island {
+            if let Some((_, puv)) = prev_primary
+                && let Some(slot) = self.slots.get_mut(hit_slot)
+                && let Some(lidx) = target_layer_for(slot)
+                && let Some(d) = slot.stamp_uv_line_raw(lidx, puv, hit_uv, brush, erase)
+            {
+                add_dirty(hit_slot, d);
+            }
+        } else if let Some(r0) = from_ray {
+            let mut last_hit: Option<(usize, Vec2)> = prev_primary;
+            let samples = 10usize;
+            for step in 1..=samples {
+                let t = step as f32 / samples as f32;
+                let ray = if step == samples {
+                    to_ray
+                } else {
+                    Ray {
+                        origin: r0.origin.lerp(to_ray.origin, t),
+                        dir: r0.dir.lerp(to_ray.dir, t).normalize_or(to_ray.dir),
+                    }
+                };
+                if let Some((s, _, _, uv)) = self.pick_3d(ray) {
+                    let from_uv = last_hit
+                        .filter(|&(ls, luv)| ls == s && luv.distance(uv) < 0.14)
+                        .map(|(_, luv)| luv)
+                        .unwrap_or(uv);
+                    if let Some(slot) = self.slots.get_mut(s)
+                        && let Some(lidx) = target_layer_for(slot)
+                        && let Some(d) = slot.stamp_uv_line_raw(lidx, from_uv, uv, brush, erase)
+                    {
+                        add_dirty(s, d);
+                    }
+                    last_hit = Some((s, uv));
+                }
+            }
+        } else if let Some(slot) = self.slots.get_mut(hit_slot)
+            && let Some(lidx) = target_layer_for(slot)
+            && let Some(d) = slot.stamp_dab_internal(lidx, hit_uv, brush, erase)
+        {
+            add_dirty(hit_slot, d);
         }
+
+        let mut next_mirror = None;
         if brush.symmetry_x {
-            let mirror_pos = Vec3::new(-pos.x, pos.y, pos.z);
-            let mirror_nrm = Vec3::new(-nrm.x, nrm.y, nrm.z).normalize_or(Vec3::Y);
+            let (mirror_pos, mirror_nrm) = self.mirror_point_and_normal(hit_pos, hit_nrm);
             let mirror_ray = Ray {
                 origin: mirror_pos + mirror_nrm * 0.25,
                 dir: -mirror_nrm,
             };
-            if let Some((m_slot, _, _, m_uv)) = self.pick_3d(mirror_ray)
-                && let Some(slot) = self.slots.get_mut(m_slot)
-            {
-                changed |= slot.erase_uv_dab(m_uv, brush);
+            if let Some((m_slot, _, _, m_uv)) = self.pick_3d(mirror_ray) {
+                let from_m = prev_mirror
+                    .filter(|&(ms, muv)| ms == m_slot && muv.distance(m_uv) < 0.14)
+                    .map(|(_, muv)| muv)
+                    .unwrap_or(m_uv);
+                if let Some(slot) = self.slots.get_mut(m_slot)
+                    && let Some(lidx) = target_layer_for(slot)
+                    && let Some(d) = slot.stamp_uv_line_raw(lidx, from_m, m_uv, brush, erase)
+                {
+                    add_dirty(m_slot, d);
+                }
+                next_mirror = Some((m_slot, m_uv));
             }
         }
-        changed
+
+        let mr_changed = erase || brush.paint_roughness || brush.paint_metallic;
+        let changed = !dirty_slots.is_empty();
+        for (slot_idx, dirty) in dirty_slots {
+            if let Some(slot) = self.slots.get_mut(slot_idx) {
+                slot.recomposite_rect(dirty, mr_changed);
+            }
+        }
+        (changed, Some((hit_slot, hit_uv)), next_mirror)
+    }
+
+    /// Paint in 3D via raycast, mirroring symmetrically across `Z = 0` on `.wtveh` vehicles (`X = 0` otherwise).
+    pub fn paint_3d(&mut self, ray: Ray, brush: BrushSettings) -> bool {
+        self.paint_3d_stroke(None, ray, None, None, brush, false).0
+    }
+
+    /// Erase paint in 3D via raycast (Paint.NET Eraser on 3D model, with symmetry support).
+    pub fn erase_3d(&mut self, ray: Ray, brush: BrushSettings) -> bool {
+        self.paint_3d_stroke(None, ray, None, None, brush, true).0
     }
 
     /// Sample the composited RGB color directly from the 3D vehicle surface (Paint.NET Color Picker).
@@ -2756,8 +3875,7 @@ impl SkinProject {
             changed |= slot.flood_fill_uv(uv, brush, tolerance_pct);
         }
         if brush.symmetry_x {
-            let mirror_pos = Vec3::new(-pos.x, pos.y, pos.z);
-            let mirror_nrm = Vec3::new(-nrm.x, nrm.y, nrm.z).normalize_or(Vec3::Y);
+            let (mirror_pos, mirror_nrm) = self.mirror_point_and_normal(pos, nrm);
             let mirror_ray = Ray {
                 origin: mirror_pos + mirror_nrm * 0.25,
                 dir: -mirror_nrm,
@@ -3067,7 +4185,7 @@ fn read_png_zip<R: Read + std::io::Seek>(
     Ok(RgbaTexture::from_rgba_image(img))
 }
 
-fn sample_bilinear_rgba(img: &RgbaTexture, x: f32, y: f32) -> [u8; 4] {
+pub(crate) fn sample_bilinear_rgba(img: &RgbaTexture, x: f32, y: f32) -> [u8; 4] {
     let w = img.width as i32;
     let h = img.height as i32;
     let x0 = x.floor() as i32;
@@ -3109,7 +4227,13 @@ fn sample_bilinear_rgba(img: &RgbaTexture, x: f32, y: f32) -> [u8; 4] {
     ]
 }
 
-fn sample_decal_supersampled(img: &RgbaTexture, x: f32, y: f32, du: f32, dv: f32) -> [u8; 4] {
+pub(crate) fn sample_decal_supersampled(
+    img: &RgbaTexture,
+    x: f32,
+    y: f32,
+    du: f32,
+    dv: f32,
+) -> [u8; 4] {
     // Rotated 2x2 sub-sample grid in premultiplied RGBA to keep downscaled decals razor sharp
     const OFFSETS: [(f32, f32); 4] = [(-0.28, -0.14), (0.14, -0.28), (0.28, 0.14), (-0.14, 0.28)];
     let mut acc = [0.0f32; 4];
@@ -3165,7 +4289,7 @@ fn fbm(x: f32, y: f32, seed: u32) -> f32 {
         + 0.15 * value_noise(x * 4.3, y * 4.3, seed ^ 0x51a7)
 }
 
-fn eval_camo_preset(preset: CamoPreset, x: f32, y: f32, seed: u32) -> [u8; 3] {
+pub fn eval_camo_preset(preset: CamoPreset, x: f32, y: f32, seed: u32) -> [u8; 3] {
     match preset {
         CamoPreset::Splinter => {
             // Hard-edged angular Voronoi/diagonal bands
@@ -3386,5 +4510,94 @@ mod tests {
             // Weapon pods must NOT bind to the airframe slot
             assert_ne!(proj.material_to_slot[10], Some(proj.active_slot));
         }
+    }
+
+    #[test]
+    fn maus_stock_wtveh_deduplicates_selfillum_body_and_excludes_accessories() {
+        let wtveh_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../samples/models/pzkpfw_VIII_maus.wtveh");
+        if !wtveh_path.is_file() {
+            return;
+        }
+        let mut proj = SkinProject::empty_preview();
+        proj.attach_vehicle_pack(&wtveh_path)
+            .expect("attach pzkpfw_VIII_maus.wtveh");
+        assert_eq!(proj.vehicle_kind, SkinVehicleKind::Tank);
+        assert!(proj.camo_preview.enabled);
+
+        let primary: Vec<_> = proj
+            .slots
+            .iter()
+            .filter(|s| !s.is_stock_accessory)
+            .collect();
+        assert_eq!(
+            primary.len(),
+            3,
+            "expected exactly Body, Turret, Gun primary slots; got {:?}",
+            primary
+                .iter()
+                .map(|s| (&s.label, &s.color_filename))
+                .collect::<Vec<_>>()
+        );
+        // mat[0] (body), mat[2] (body selfillum nocamo), mat[11] (skinned body) must ALL share one slot!
+        assert_eq!(proj.material_to_slot[0], proj.material_to_slot[2]);
+        assert_eq!(proj.material_to_slot[0], proj.material_to_slot[11]);
+
+        // Verify `.wtveh` symmetry mirrors left/right across Z=0 (not front/back X=0)
+        let (mp, mn) = proj.mirror_point_and_normal(Vec3::new(1.5, 2.5, 1.2), Vec3::Z);
+        assert!((mp - Vec3::new(1.5, 2.5, -1.2)).length() < 1e-5);
+        assert!((mn - Vec3::NEG_Z).length() < 1e-5);
+    }
+
+    #[test]
+    fn dirty_rect_recomposite_matches_full_recomposite() {
+        let base_c =
+            RgbaTexture::new(128, 128, vec![90, 100, 95, 255].repeat(128 * 128)).expect("base");
+        let mut slot = TextureSlot::from_base_textures(
+            "t".into(),
+            "Test".into(),
+            VehiclePart::Body,
+            TextureRole::AlbedoColor,
+            Some(&base_c),
+            None,
+            None,
+            None,
+        );
+        let init_rev = slot.revision;
+        let init_nrm_rev = slot.normal_revision;
+        let brush = BrushSettings {
+            radius_uv: 0.06,
+            hardness: 0.65,
+            opacity: 0.9,
+            paint_color: true,
+            color: [220, 40, 30],
+            paint_roughness: true,
+            roughness: 80,
+            paint_metallic: true,
+            metallic: 190,
+            paint_camo_mask: true,
+            camo_passthrough: 0,
+            symmetry_x: false,
+        };
+        assert!(slot.paint_uv_line(Vec2::new(0.2, 0.3), Vec2::new(0.35, 0.4), brush, false));
+        assert_eq!(
+            slot.normal_revision, init_nrm_rev,
+            "brush paint must not bump normal_revision"
+        );
+        let dirty = slot
+            .dirty_rect_since(init_rev)
+            .expect("dirty rect must be recorded");
+        assert!(!dirty.is_empty());
+
+        let partial_albedo = slot.composited_albedo_rgba.clone();
+        let partial_mr = slot.composited_mr_rgba.clone();
+
+        slot.recomposite();
+        assert_eq!(partial_albedo, slot.composited_albedo_rgba);
+        assert_eq!(partial_mr, slot.composited_mr_rgba);
+        assert!(
+            slot.dirty_rect_since(init_rev).is_none(),
+            "full recomposite clears dirty history"
+        );
     }
 }
