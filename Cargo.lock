@@ -7621,7 +7621,7 @@ dependencies = [
 
 [[package]]
 name = "wt-automation"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "glam 0.30.10",
@@ -7636,7 +7636,7 @@ dependencies = [
 
 [[package]]
 name = "wt-blk"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "thiserror 2.0.24",
@@ -7644,7 +7644,7 @@ dependencies = [
 
 [[package]]
 name = "wt-dagor-pbr"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "glam 0.30.10",
  "rayon",
@@ -7654,7 +7654,7 @@ dependencies = [
 
 [[package]]
 name = "wt-dds"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ddsfile",
  "image",
@@ -7678,7 +7678,7 @@ dependencies = [
 
 [[package]]
 name = "wt-model-bridge"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "glam 0.30.10",
@@ -7698,7 +7698,7 @@ dependencies = [
 
 [[package]]
 name = "wt-project"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "glam 0.30.10",
@@ -7718,7 +7718,7 @@ dependencies = [
 
 [[package]]
 name = "wt-skincraft"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "craft",
@@ -7738,7 +7738,7 @@ dependencies = [
 
 [[package]]
 name = "wt-skincraft-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -7769,7 +7769,7 @@ dependencies = [
 
 [[package]]
 name = "wt-viewport"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "egui",

@@ -4859,7 +4859,7 @@ impl eframe::App for WtSkinCraftApp {
 impl WtSkinCraftApp {
     fn tick_demo_capture(&mut self, ctx: &egui::Context) {
         if let Some(cap) = self.single_shot_capture.as_mut() {
-            if self.pending_project_load.is_some() {
+            if self.pending_project_load.is_some() || self.explorer.is_loading() {
                 ctx.request_repaint();
                 return;
             }

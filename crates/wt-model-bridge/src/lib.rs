@@ -14,6 +14,7 @@ pub mod external;
 pub use catalog::{
     VehicleCatalogEntry, VehicleCategory, VehicleCountry, VehiclePreview, build_vehicle_catalog,
     infer_country_from_name, parse_steam_library_vdf, parse_units_csv, render_vehicle_preview,
+    render_vehicle_preview_multi,
 };
 pub use external::{ExternalMaterial, ExternalModel, load_external_mesh};
 
@@ -200,7 +201,7 @@ pub fn discover_vehicles(game_dir: &Path, filter: Option<&str>) -> Result<Vec<Di
                 if res.class_id != class_id::DYN_MODEL {
                     continue;
                 }
-                if res.name.ends_with("_dmg") || res.name.contains("_cockpit") {
+                if is_excluded_model_name(&res.name) {
                     continue;
                 }
                 if let Some(ref f) = filter_lower
@@ -222,9 +223,57 @@ pub fn discover_vehicles(game_dir: &Path, filter: Option<&str>) -> Result<Vec<Di
         })
         .collect();
 
-    found.sort_by(|a, b| a.model_name.cmp(&b.model_name));
-    found.dedup_by(|a, b| a.model_name == b.model_name);
+    found.sort_by(|a, b| {
+        a.model_name
+            .to_ascii_lowercase()
+            .cmp(&b.model_name.to_ascii_lowercase())
+    });
+    found.dedup_by(|a, b| a.model_name.eq_ignore_ascii_case(&b.model_name));
     Ok(found)
+}
+
+/// Returns `true` for internal/cutaway/damage/ordnance `DynModel` resources that should never
+/// appear as selectable skinnable vehicles in the Model Explorer.
+pub fn is_excluded_model_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    if low.ends_with("_xray")
+        || low.contains("_xray_")
+        || low.ends_with("_dmg")
+        || low.ends_with("_dm")
+        || low.contains("_cockpit")
+        || low.ends_with("_expl")
+        || low.ends_with("_wreck")
+        || low.ends_with("_crash")
+        || low.ends_with("_dead")
+        || low.ends_with("_destroyed")
+        || low.ends_with("_deform")
+        || low.ends_with("_destr")
+        || low.ends_with("_collision")
+        || low.ends_with("_skel")
+    {
+        return true;
+    }
+    if low.contains("_smoke_barrel")
+        || low.contains("_cartridge_case")
+        || low.contains("_rocket")
+        || low.contains("_missile")
+    {
+        return true;
+    }
+    const EXCLUDED_PREFIXES: &[&str] = &[
+        "tank_shell_",
+        "tank_sabot_",
+        "plane_shell_",
+        "grenade_",
+        "torpedo_",
+        "depth_charge_",
+        "mine_",
+        "bomb_",
+        "ac_",
+        "ct_",
+        "cartridge_case",
+    ];
+    EXCLUDED_PREFIXES.iter().any(|pfx| low.starts_with(pfx))
 }
 
 fn collect_grp_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -243,8 +292,18 @@ fn looks_like_vehicle_pack(path_lower: &str) -> bool {
     let fname = path_lower.rsplit('/').next().unwrap_or(path_lower);
     if path_lower.contains("/pkg_infantry/")
         || path_lower.contains("/pkg_cockpits/")
+        || fname == "units.grp"
+        || fname == "air.grp"
         || fname.contains("_xray")
         || fname.contains("_logic")
+        || fname.contains("_weaponry")
+        || fname.contains("_towed")
+        || fname.contains("railway_vehicles")
+        || fname.contains("_train_")
+        || fname.contains("_wagon")
+        || fname.contains("sleeping_car")
+        || fname.contains("panzerzug")
+        || fname.contains("caterpillar_d7")
         || fname.contains("damaged_ri")
         || fname.contains("vehicles_ri")
         || fname.contains("oil_tank")
@@ -348,6 +407,8 @@ pub struct SubMeshRecord {
 pub struct VehicleManifest {
     pub schema_version: u32,
     pub model_name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub component_models: Vec<String>,
     pub vehicle_kind: SkinVehicleKind,
     pub vertex_count: u32,
     pub index_count: u32,
@@ -378,6 +439,15 @@ pub struct SlotBinding {
     pub normal_override: Option<TextureMapping>,
 }
 
+/// Read only `manifest.json` from an existing `.wtveh` archive without decoding geometry or textures.
+pub fn read_wtveh_manifest(path: &Path) -> Result<VehicleManifest> {
+    let file = File::open(path)
+        .with_context(|| format!("opening `.wtveh` archive at {}", path.display()))?;
+    let mut archive = ZipArchive::new(BufReader::new(file))?;
+    let f = archive.by_name("manifest.json")?;
+    Ok(serde_json::from_reader(f)?)
+}
+
 /// Extract a vehicle directly from a local War Thunder install into a portable `.wtveh` pack.
 ///
 /// This is designed to be run on a machine with War Thunder installed (e.g. Windows) and produces
@@ -389,57 +459,140 @@ pub fn pack_vehicle_from_wt(
     lod: usize,
     out_path: &Path,
 ) -> Result<VehicleManifest> {
+    pack_vehicle_models_from_wt(
+        game_dir,
+        grp_path,
+        model_name,
+        &[model_name.to_string()],
+        lod,
+        out_path,
+    )
+}
+
+/// Extract one or more companion `DynModel`s from the same `.grp` pack and merge them into a
+/// single combined portable `.wtveh` archive (e.g. Churchill Crocodile + towed fuel trailer).
+pub fn pack_vehicle_models_from_wt(
+    game_dir: &Path,
+    grp_path: &Path,
+    primary_model_name: &str,
+    model_names: &[String],
+    lod: usize,
+    out_path: &Path,
+) -> Result<VehicleManifest> {
+    let fallback_single = [primary_model_name.to_string()];
+    let names = if model_names.is_empty() {
+        &fallback_single[..]
+    } else {
+        model_names
+    };
+
     let tex_index = Arc::new(vehicle::texture_index(game_dir)?);
     let lib = vehicle::Library::with_index(game_dir, Arc::clone(&tex_index))?;
     let texlib = TextureLibrary::from_index(tex_index);
 
-    let veh = lib
-        .load(grp_path, model_name, lod)
-        .with_context(|| format!("loading `{model_name}` from {}", grp_path.display()))?;
+    type MatKey = (String, Option<String>, Option<String>, bool, u8, u32);
+    let alpha_key = |a: Alpha| -> (u8, u32) {
+        match a {
+            Alpha::Opaque => (0, 0),
+            Alpha::Mask(c) => (1, c.to_bits()),
+            Alpha::Blend => (2, 0),
+        }
+    };
 
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut normals: Vec<[f32; 3]> = Vec::new();
     let mut uvs: Vec<[f32; 2]> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
     let mut submeshes: Vec<SubMeshRecord> = Vec::new();
+    let mut nodes: Vec<VehicleNode> = Vec::new();
+    let mut merged_materials = Vec::new();
+    let mut mat_dedup: BTreeMap<MatKey, usize> = BTreeMap::new();
 
-    for mesh in &veh.meshes {
-        if mesh.indices.is_empty() || mesh.positions.is_empty() {
-            continue;
-        }
-        let base_vertex = positions.len() as u32;
-        let index_start = indices.len() as u32;
+    for (model_idx, mname) in names.iter().enumerate() {
+        let veh = lib
+            .load(grp_path, mname, lod)
+            .with_context(|| format!("loading `{mname}` from {}", grp_path.display()))?;
 
-        positions.extend_from_slice(&mesh.positions);
-        if mesh.normals.len() == mesh.positions.len() {
-            normals.extend_from_slice(&mesh.normals);
-        } else {
-            normals.extend(std::iter::repeat_n([0.0, 1.0, 0.0], mesh.positions.len()));
-        }
-        if mesh.uvs.len() == mesh.positions.len() {
-            uvs.extend_from_slice(&mesh.uvs);
-        } else {
-            uvs.extend(std::iter::repeat_n([0.0, 0.0], mesh.positions.len()));
-        }
-        for &idx in &mesh.indices {
-            indices.push(base_vertex + idx);
+        let mut mat_remap = Vec::with_capacity(veh.materials.len());
+        for mat in veh.materials {
+            let (ad, ac) = alpha_key(mat.alpha);
+            let key: MatKey = (
+                mat.name.clone(),
+                mat.color_key.clone(),
+                mat.pbr_key.clone(),
+                mat.double_sided,
+                ad,
+                ac,
+            );
+            let idx = if let Some(&existing) = mat_dedup.get(&key) {
+                existing
+            } else {
+                let next = merged_materials.len();
+                merged_materials.push(mat);
+                mat_dedup.insert(key, next);
+                next
+            };
+            mat_remap.push(idx);
         }
 
-        let node_name = veh
-            .nodes
-            .get(mesh.node)
-            .map(|n| n.name.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("part_{}", submeshes.len()));
+        let base_node = nodes.len();
+        for n in &veh.nodes {
+            let node_name = if model_idx > 0 {
+                format!("{mname}/{}", n.name)
+            } else {
+                n.name.clone()
+            };
+            nodes.push(VehicleNode {
+                name: node_name,
+                parent: n.parent.map(|p| p + base_node),
+                pivot: n.pivot,
+            });
+        }
 
-        submeshes.push(SubMeshRecord {
-            name: node_name,
-            material: mesh.material,
-            node: mesh.node,
-            skinned: mesh.skinned,
-            index_start,
-            index_count: mesh.indices.len() as u32,
-        });
+        for mesh in &veh.meshes {
+            if mesh.indices.is_empty() || mesh.positions.is_empty() {
+                continue;
+            }
+            let base_vertex = positions.len() as u32;
+            let index_start = indices.len() as u32;
+
+            positions.extend_from_slice(&mesh.positions);
+            if mesh.normals.len() == mesh.positions.len() {
+                normals.extend_from_slice(&mesh.normals);
+            } else {
+                normals.extend(std::iter::repeat_n([0.0, 1.0, 0.0], mesh.positions.len()));
+            }
+            if mesh.uvs.len() == mesh.positions.len() {
+                uvs.extend_from_slice(&mesh.uvs);
+            } else {
+                uvs.extend(std::iter::repeat_n([0.0, 0.0], mesh.positions.len()));
+            }
+            for &idx in &mesh.indices {
+                indices.push(base_vertex + idx);
+            }
+
+            let raw_node_name = veh
+                .nodes
+                .get(mesh.node)
+                .map(|n| n.name.as_str())
+                .filter(|s| !s.is_empty());
+            let node_name = match (model_idx > 0, raw_node_name) {
+                (true, Some(rn)) => format!("{mname}/{rn}"),
+                (true, None) => format!("{mname}/part_{}", submeshes.len()),
+                (false, Some(rn)) => rn.to_string(),
+                (false, None) => format!("part_{}", submeshes.len()),
+            };
+
+            let mapped_mat = mat_remap.get(mesh.material).copied().unwrap_or(0);
+            submeshes.push(SubMeshRecord {
+                name: node_name,
+                material: mapped_mat,
+                node: base_node + mesh.node,
+                skinned: mesh.skinned,
+                index_start,
+                index_count: mesh.indices.len() as u32,
+            });
+        }
     }
 
     if let Some(parent) = out_path.parent() {
@@ -452,8 +605,8 @@ pub fn pack_vehicle_from_wt(
     let mut zip = ZipWriter::new(BufWriter::new(file));
     let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
-    let mut material_slots = Vec::with_capacity(veh.materials.len());
-    for (idx, mat) in veh.materials.iter().enumerate() {
+    let mut material_slots = Vec::with_capacity(merged_materials.len());
+    for (idx, mat) in merged_materials.iter().enumerate() {
         let color_png = if let Some(img) = &mat.color {
             let rel = format!("textures/mat{idx}_color.png");
             write_png_to_zip(&mut zip, &rel, img.width, img.height, &img.rgba, opts)?;
@@ -523,16 +676,6 @@ pub fn pack_vehicle_from_wt(
         });
     }
 
-    let nodes = veh
-        .nodes
-        .iter()
-        .map(|n| VehicleNode {
-            name: n.name.clone(),
-            parent: n.parent,
-            pivot: n.pivot,
-        })
-        .collect();
-
     let vehicle_kind = if material_slots.iter().any(|m| {
         matches!(
             m.part,
@@ -554,9 +697,16 @@ pub fn pack_vehicle_from_wt(
         }
     };
 
+    let component_models = if names.len() > 1 {
+        names.to_vec()
+    } else {
+        Vec::new()
+    };
+
     let manifest = VehicleManifest {
         schema_version: 1,
-        model_name: model_name.to_string(),
+        model_name: primary_model_name.to_string(),
+        component_models,
         vehicle_kind,
         vertex_count: positions.len() as u32,
         index_count: indices.len() as u32,
@@ -831,6 +981,7 @@ mod tests {
             manifest: VehicleManifest {
                 schema_version: 1,
                 model_name: "test_tri".into(),
+                component_models: Vec::new(),
                 vehicle_kind: SkinVehicleKind::Aircraft,
                 vertex_count: 3,
                 index_count: 3,
@@ -911,6 +1062,16 @@ mod tests {
         let excluded = [
             "content/base/res/aircrafts/aircraft_xray.grp",
             "content/base/res/aircrafts/aircraft_logic.grp",
+            "content/base/res/aircrafts/air.grp",
+            "content/base/res/units.grp",
+            "content/base/res/ships/it_pships_weaponry.grp",
+            "content/base/res/tanks/germ_towed.grp",
+            "content/base/res/tanks/usa_railway_vehicles.grp",
+            "content/base/res/tanks/germ_train_a.grp",
+            "content/base/res/tanks/ussr_hopper_wagon.grp",
+            "content/base/res/tanks/ussr_sleeping_car.grp",
+            "content/base/res/tanks/germ_panzerzug_bp_44.grp",
+            "content/base/res/tanks/ussr_caterpillar_d7.grp",
             "content/pkg_infantry/res/pkg_infantry_tanks.grp",
             "content/base/res/oil_tank.grp",
         ];
@@ -918,6 +1079,42 @@ mod tests {
             assert!(
                 !looks_like_vehicle_pack(path),
                 "expected `{path}` to be excluded"
+            );
+        }
+    }
+
+    #[test]
+    fn excluded_model_name_filtering() {
+        for bad in [
+            "begleitpanzer_57_xray",
+            "pzkpfw_VIII_maus_xray",
+            "artillerie_turret_a_xray",
+            "tank_xray_part",
+            "leopard_2a7v_dmg",
+            "bf_109_cockpit",
+            "ba_10_expl",
+            "tank_shell_ap",
+            "9m114_rocket",
+            "is_2m_kit_4rank_smoke_barrel",
+            "torpedo_533mm_a184",
+        ] {
+            assert!(
+                is_excluded_model_name(bad),
+                "expected `{bad}` to be excluded"
+            );
+        }
+        for good in [
+            "begleitpanzer_57",
+            "pzkpfw_VIII_maus",
+            "a22f_mk_7_churchill_crocodile",
+            "crocodile",
+            "saab_ja37di",
+            "flpz_IV_Wirbelwind",
+            "mig_25pd",
+        ] {
+            assert!(
+                !is_excluded_model_name(good),
+                "expected `{good}` to be kept"
             );
         }
     }
