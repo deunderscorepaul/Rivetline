@@ -3,12 +3,15 @@
 //! X=0 symmetry, multi-variant `.blk` management, and `.wtskin` / `UserSkins/` export.
 
 pub mod bake;
+pub mod text;
 pub use bake::{BakedMeshMaps, bake_slot_mesh_maps};
+pub use text::{TextAlign, TextStyle, available_font_presets, render_text_rgba};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
 use glam::{Vec2, Vec3};
@@ -22,7 +25,7 @@ use wt_blk::{
 };
 use wt_dagor_pbr::{blend_rnm_normals, pack_dagor_normal, unpack_dagor_normal};
 use wt_dds::{ExportOptions, RgbaTexture, read_texture, write_texture};
-use wt_model_bridge::{VehiclePack, load_external_mesh};
+use wt_model_bridge::{MaterialAlphaMode, VehicleMaterialSlot, VehiclePack, load_external_mesh};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
@@ -179,7 +182,7 @@ pub enum SkinLayerKind {
     /// Non-destructive 2D UV-space image/decal sticker (fast UV editing).
     Decal {
         source_name: String,
-        image: RgbaTexture,
+        image: Arc<RgbaTexture>,
         /// UV center of the decal (`0..=1`).
         center_uv: [f32; 2],
         /// Width & height in UV units.
@@ -197,7 +200,7 @@ pub enum SkinLayerKind {
         /// Optional shared group ID linking this decal across multiple vehicle parts (e.g., hull + turret).
         group_id: Option<u64>,
         source_name: String,
-        image: RgbaTexture,
+        image: Arc<RgbaTexture>,
         /// World-space anchor point on the vehicle surface.
         origin: [f32; 3],
         /// Outward projection surface normal.
@@ -351,7 +354,7 @@ impl SkinLayer {
             blend_mode: LayerBlendMode::Normal,
             kind: SkinLayerKind::Decal {
                 source_name: source_name.into(),
-                image,
+                image: Arc::new(image),
                 center_uv,
                 scale_uv: [h * aspect, h],
                 rotation_deg: 0.0,
@@ -386,7 +389,7 @@ impl SkinLayer {
             kind: SkinLayerKind::ProjectedDecal3D {
                 group_id,
                 source_name: source_name.into(),
-                image,
+                image: Arc::new(image),
                 origin: origin.to_array(),
                 normal: n.to_array(),
                 right: right.to_array(),
@@ -446,6 +449,10 @@ pub struct TextureSlot {
     pub role: TextureRole,
     pub width: u32,
     pub height: u32,
+    /// True for read-only stock vehicle part textures auto-loaded from a `.wtveh` pack
+    /// (pylons, weapon pods, tracks, MG34) so they render accurately without polluting
+    /// editable skin slots, `.wtskin` saves, or `UserSkins/` exports.
+    pub is_stock_accessory: bool,
     /// Target `_c` (or standalone auxiliary) filename for export, e.g. `jas39c_c.dds`.
     pub color_filename: Option<String>,
     /// Target `_n` filename for export, e.g. `jas39c_n.dds`.
@@ -531,6 +538,7 @@ impl TextureSlot {
             height,
             color_filename,
             normal_filename,
+            is_stock_accessory: false,
             preserve_factory_normals: true,
             base_albedo_rgba,
             base_roughness,
@@ -638,6 +646,9 @@ impl TextureSlot {
                     let x1 = (((cx + bound).clamp(0.0, 1.0)) * w as f32).ceil() as usize;
                     let y0 = (((cy - bound).clamp(0.0, 1.0)) * h as f32).floor() as usize;
                     let y1 = (((cy + bound).clamp(0.0, 1.0)) * h as f32).ceil() as usize;
+                    let du = (iw / (sx * w as f32)).max(0.0);
+                    let dv = (ih / (sy * h as f32)).max(0.0);
+                    let use_supersample = du > 1.3 || dv > 1.3;
 
                     for y in y0..y1.min(h) {
                         let v = (y as f32 + 0.5) / h as f32;
@@ -650,7 +661,17 @@ impl TextureSlot {
                             if !(0.0..1.0).contains(&lx) || !(0.0..1.0).contains(&ly) {
                                 continue;
                             }
-                            let sample = sample_bilinear_rgba(image, lx * iw - 0.5, ly * ih - 0.5);
+                            let sample = if use_supersample {
+                                sample_decal_supersampled(
+                                    image,
+                                    lx * iw - 0.5,
+                                    ly * ih - 0.5,
+                                    du,
+                                    dv,
+                                )
+                            } else {
+                                sample_bilinear_rgba(image, lx * iw - 0.5, ly * ih - 0.5)
+                            };
                             let a = (f32::from(sample[3]) / 255.0) * op;
                             if a <= 0.001 {
                                 continue;
@@ -703,13 +724,78 @@ impl TextureSlot {
                     let sy = size_m[1].max(0.01);
                     let depth = (*depth_m).max(0.02);
                     let min_dot = angle_cutoff_deg.clamp(5.0, 90.0).to_radians().cos();
+                    let angle_hi = (min_dot + 0.04).min(1.0);
+                    let depth_lo = depth * 0.96;
                     let (sin_r, cos_r) = (-rotation_deg.to_radians()).sin_cos();
                     let iw = image.width as f32;
                     let ih = image.height as f32;
+                    let inv_w = 1.0 / w as f32;
+                    let inv_h = 1.0 / h as f32;
                     let mirror = *mirror_x;
                     let block = *block_tank_camo;
                     let ov_r = *override_roughness;
                     let ov_m = *override_metallic;
+
+                    let smoothstep = |edge0: f32, edge1: f32, x: f32| -> f32 {
+                        if edge1 <= edge0 {
+                            return if x >= edge1 { 1.0 } else { 0.0 };
+                        }
+                        let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+                        t * t * (3.0 - 2.0 * t)
+                    };
+
+                    let eval_premul = |p: Vec3, n: Vec3| -> [f32; 4] {
+                        let nd = n.dot(nrm);
+                        if nd < min_dot {
+                            return [0.0; 4];
+                        }
+                        let rel = p - orig;
+                        let dz = rel.dot(nrm).abs();
+                        if dz > depth {
+                            return [0.0; 4];
+                        }
+                        let dx = rel.dot(r_axis);
+                        let dy = rel.dot(u_axis);
+                        let lx = (dx * cos_r - dy * sin_r) / sx + 0.5;
+                        let ly = -(dx * sin_r + dy * cos_r) / sy + 0.5;
+                        if !(0.0..1.0).contains(&lx) || !(0.0..1.0).contains(&ly) {
+                            return [0.0; 4];
+                        }
+                        let angle_fade = smoothstep(min_dot, angle_hi, nd);
+                        let depth_fade = 1.0 - smoothstep(depth_lo, depth, dz);
+                        let fade = angle_fade * depth_fade;
+                        if fade <= 1e-4 {
+                            return [0.0; 4];
+                        }
+                        let s = sample_bilinear_rgba(image, lx * iw - 0.5, ly * ih - 0.5);
+                        let a = (f32::from(s[3]) / 255.0) * fade;
+                        [
+                            f32::from(s[0]) * a,
+                            f32::from(s[1]) * a,
+                            f32::from(s[2]) * a,
+                            a,
+                        ]
+                    };
+
+                    let in_relaxed_frustum = |p: Vec3, n: Vec3| -> bool {
+                        let nd = n.dot(nrm);
+                        if nd < min_dot - 0.12 {
+                            return false;
+                        }
+                        let rel = p - orig;
+                        if rel.dot(nrm).abs() > depth * 1.15 {
+                            return false;
+                        }
+                        let dx = rel.dot(r_axis);
+                        let dy = rel.dot(u_axis);
+                        let lx = (dx * cos_r - dy * sin_r) / sx + 0.5;
+                        let ly = -(dx * sin_r + dy * cos_r) / sy + 0.5;
+                        (-0.08..=1.08).contains(&lx) && (-0.08..=1.08).contains(&ly)
+                    };
+
+                    let max_r = (sx * 0.55).hypot(sy * 0.55).hypot(depth * 1.15)
+                        + maps.seam_threshold * 1.5;
+                    let max_r_sq = max_r * max_r;
 
                     albedo
                         .par_chunks_exact_mut(4)
@@ -717,45 +803,74 @@ impl TextureSlot {
                         .zip(metallic.par_iter_mut())
                         .enumerate()
                         .for_each(|(i, ((dst_c, dst_r), dst_m))| {
-                            let u = ((i % w) as f32 + 0.5) / w as f32;
-                            let v = ((i / w) as f32 + 0.5) / h as f32;
-                            let Some((mut wp, mut wn)) = maps.sample_world(u, v) else {
+                            let fx = (i % w) as f32 + 0.5;
+                            let fy = (i / w) as f32 + 0.5;
+                            let u = fx * inv_w;
+                            let v = fy * inv_h;
+                            // Ultra-fast bounding-sphere early-out skips ~95% of 4K texels in 1 lookup
+                            let Some(fast_p) = maps.sample_world_fast(u, v) else {
+                                return;
+                            };
+                            if (fast_p - orig).length_squared() > max_r_sq {
+                                if !mirror {
+                                    return;
+                                }
+                                let fast_mp = Vec3::new(-fast_p.x, fast_p.y, fast_p.z);
+                                if (fast_mp - orig).length_squared() > max_r_sq {
+                                    return;
+                                }
+                            }
+                            let Some((cwp, cwn)) = maps.sample_world(u, v) else {
                                 return;
                             };
 
-                            let eval_side = |p: Vec3, n: Vec3| -> Option<[u8; 4]> {
-                                if n.dot(nrm) < min_dot {
-                                    return None;
+                            // Fast center-texel reject for pixels far from the decal frustum
+                            if !mirror && !in_relaxed_frustum(cwp, cwn) {
+                                return;
+                            }
+                            if mirror {
+                                let mp = Vec3::new(-cwp.x, cwp.y, cwp.z);
+                                let mn = Vec3::new(-cwn.x, cwn.y, cwn.z);
+                                if !in_relaxed_frustum(cwp, cwn) && !in_relaxed_frustum(mp, mn) {
+                                    return;
                                 }
-                                let rel = p - orig;
-                                let dz = rel.dot(nrm);
-                                if dz.abs() > depth {
-                                    return None;
-                                }
-                                let dx = rel.dot(r_axis);
-                                let dy = rel.dot(u_axis);
-                                let lx = (dx * cos_r - dy * sin_r) / sx + 0.5;
-                                let ly = -(dx * sin_r + dy * cos_r) / sy + 0.5;
-                                if !(0.0..1.0).contains(&lx) || !(0.0..1.0).contains(&ly) {
-                                    return None;
-                                }
-                                Some(sample_bilinear_rgba(image, lx * iw - 0.5, ly * ih - 0.5))
-                            };
-
-                            let mut hit = eval_side(wp, wn);
-                            if hit.is_none() && mirror {
-                                wp.x = -wp.x;
-                                wn.x = -wn.x;
-                                hit = eval_side(wp, wn);
                             }
 
-                            let Some(sample) = hit else { return };
-                            let a = (f32::from(sample[3]) / 255.0) * op;
+                            // 2x2 sub-texel supersampling for crisp, alias-free text & outlines
+                            const SUB_OFFSETS: [(f32, f32); 4] =
+                                [(-0.25, -0.25), (0.25, -0.25), (-0.25, 0.25), (0.25, 0.25)];
+                            let mut acc = [0.0f32; 4];
+                            for (ox, oy) in SUB_OFFSETS {
+                                let su = (fx + ox) * inv_w;
+                                let sv = (fy + oy) * inv_h;
+                                let Some((wp, wn)) = maps.sample_world(su, sv) else {
+                                    continue;
+                                };
+                                let mut sp = eval_premul(wp, wn);
+                                if sp[3] < 1e-4 && mirror {
+                                    let mp = Vec3::new(-wp.x, wp.y, wp.z);
+                                    let mn = Vec3::new(-wn.x, wn.y, wn.z);
+                                    sp = eval_premul(mp, mn);
+                                }
+                                acc[0] += sp[0];
+                                acc[1] += sp[1];
+                                acc[2] += sp[2];
+                                acc[3] += sp[3];
+                            }
+
+                            let avg_a = acc[3] * 0.25;
+                            let a = avg_a * op;
                             if a <= 0.001 {
                                 return;
                             }
+                            let inv_a = 1.0 / acc[3].max(1e-5);
+                            let sample_rgb = [
+                                (acc[0] * inv_a).round().clamp(0.0, 255.0) as u8,
+                                (acc[1] * inv_a).round().clamp(0.0, 255.0) as u8,
+                                (acc[2] * inv_a).round().clamp(0.0, 255.0) as u8,
+                            ];
                             for k in 0..3 {
-                                dst_c[k] = blend_channel(mode, dst_c[k], sample[k], a);
+                                dst_c[k] = blend_channel(mode, dst_c[k], sample_rgb[k], a);
                             }
                             if block {
                                 let bg = f32::from(dst_c[3]);
@@ -1513,14 +1628,14 @@ impl SkinProject {
         for m in &primary.mappings {
             match m.role {
                 TextureRole::AlbedoColor => {
-                    let key = (format!("{:?}", m.part), false);
+                    let key = (mapping_pair_stem(&m.from), false);
                     let entry = part_groups
                         .entry(key)
                         .or_insert_with(|| (m.part.clone(), TextureRole::AlbedoColor, None, None));
                     entry.2 = Some(m.to.clone());
                 }
                 TextureRole::PackedNormal => {
-                    let key = (format!("{:?}", m.part), false);
+                    let key = (mapping_pair_stem(&m.from), false);
                     let entry = part_groups
                         .entry(key)
                         .or_insert_with(|| (m.part.clone(), TextureRole::AlbedoColor, None, None));
@@ -1553,7 +1668,13 @@ impl SkinProject {
                 (VehiclePart::Body, _) => "Tank Hull / Body".into(),
                 (VehiclePart::Turret, _) => "Tank Turret".into(),
                 (VehiclePart::Gun, _) => "Tank Gun / Mantlet".into(),
+                (VehiclePart::Tracks, _) => "Tank Tracks".into(),
                 (VehiclePart::Airframe, _) => "Airframe (_c + _n)".into(),
+                (VehiclePart::Cockpit, _) => "Cockpit / Interior".into(),
+                (VehiclePart::Auxiliary(name), _) if name == "glass" => "Glass / Canopy".into(),
+                (VehiclePart::Auxiliary(name), _) if name == "addarmor" => {
+                    format!("Add-On Armor ({key})")
+                }
                 (_, TextureRole::CamoSwatch) => "Tank Camo Swatch".into(),
                 (_, TextureRole::JetFlame) => "Afterburner Flame".into(),
                 (_, TextureRole::NormalDetail) => "Micro Normal Detail".into(),
@@ -1580,10 +1701,24 @@ impl SkinProject {
             return Ok(Self::empty_preview());
         }
 
-        // Default to the first primary painted surface (not the camo swatch)
+        // Default to the largest primary exterior painted surface (not cockpit, glass, or camo swatch)
         let active_slot = slots
             .iter()
-            .position(|s| s.role == TextureRole::AlbedoColor)
+            .enumerate()
+            .filter(|(_, s)| {
+                s.role == TextureRole::AlbedoColor
+                    && matches!(
+                        s.part,
+                        VehiclePart::Airframe | VehiclePart::Body | VehiclePart::Turret
+                    )
+            })
+            .max_by_key(|(_, s)| u64::from(s.width) * u64::from(s.height))
+            .map(|(i, _)| i)
+            .or_else(|| {
+                slots
+                    .iter()
+                    .position(|s| s.role == TextureRole::AlbedoColor)
+            })
             .unwrap_or(0);
 
         let mut mesh = primitives::preview_orb();
@@ -1631,18 +1766,52 @@ impl SkinProject {
     /// and auto-binding `.blk` slots to the vehicle's materials!
     pub fn attach_vehicle_pack(&mut self, wtveh_path: &Path) -> Result<()> {
         let pack = VehiclePack::load(wtveh_path)?;
+        self.attach_loaded_vehicle_pack(pack)
+    }
+
+    /// Attach an already-loaded [`VehiclePack`], clearing any prior stock accessory slots,
+    /// hiding FX/null/glass materials, binding custom `.blk` skin slots precisely, and
+    /// displaying stock textures for unmodified vehicle parts (pylons, pods, tracks, MG34).
+    pub fn attach_loaded_vehicle_pack(&mut self, pack: VehiclePack) -> Result<()> {
         let tc_mesh = pack.to_texturecraft_mesh()?;
         let bvh = Bvh::new(&tc_mesh);
 
-        // If project has no skin loaded yet, populate slots from the vehicle's stock textures
+        // Remove any previously appended stock accessory slots from an earlier vehicle attach
+        self.slots.retain(|s| !s.is_stock_accessory);
+        if self.active_slot >= self.slots.len() {
+            self.active_slot = 0;
+        }
+
+        if pack.manifest.vehicle_kind != SkinVehicleKind::Unknown {
+            self.vehicle_kind = pack.manifest.vehicle_kind;
+            self.camo_preview.enabled = self.vehicle_kind == SkinVehicleKind::Tank;
+        }
+
+        // If project has no skin loaded yet, populate deduplicated slots from the vehicle's stock textures
+        // and auto-generate a primary `.blk` variant targeting its main exterior material(s).
         if self.source_dir.is_none() && self.variants.is_empty() {
             self.slots.clear();
             self.title = pack.manifest.model_name.clone();
-            self.vehicle_kind = pack.manifest.vehicle_kind;
-            self.camo_preview.enabled = self.vehicle_kind == SkinVehicleKind::Tank;
 
+            let model_lower = pack.manifest.model_name.to_ascii_lowercase();
             let mut mat_to_slot = vec![None; pack.manifest.materials.len()];
+            let mut stock_dedup: HashMap<(Option<String>, Option<String>), usize> = HashMap::new();
+            let mut first_textured_slot: Option<usize> = None;
+            let mut has_primary = false;
+            let mut variant_mappings: Vec<TextureMapping> = Vec::new();
+            let mut seen_from: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+
             for mat in &pack.manifest.materials {
+                if is_hidden_fx_material(mat) {
+                    continue;
+                }
+                let dedup_key = (mat.color_key.clone(), mat.pbr_key.clone());
+                if let Some(&existing_idx) = stock_dedup.get(&dedup_key) {
+                    mat_to_slot[mat.index] = Some(existing_idx);
+                    continue;
+                }
+
                 let raw_c = mat
                     .raw_color_png
                     .as_deref()
@@ -1655,43 +1824,301 @@ impl SkinProject {
                 if raw_c.is_none() && raw_n.is_none() {
                     continue;
                 }
+
+                let is_primary = matches!(
+                    mat.part,
+                    VehiclePart::Body | VehiclePart::Turret | VehiclePart::Gun
+                ) || mat
+                    .color_key
+                    .as_deref()
+                    .is_some_and(|k| k.to_ascii_lowercase().starts_with(&model_lower))
+                    || mat
+                        .pbr_key
+                        .as_deref()
+                        .is_some_and(|k| k.to_ascii_lowercase().starts_with(&model_lower));
+
+                let color_base = mat.color_key.as_deref().map(|k| {
+                    k.split("__")
+                        .next()
+                        .unwrap_or(k)
+                        .split('+')
+                        .next()
+                        .unwrap_or(k)
+                        .to_string()
+                });
+                let c_name = if is_primary {
+                    color_base.as_ref().map(|k| format!("{k}.dds"))
+                } else {
+                    None
+                };
+                let n_name = if is_primary {
+                    mat.pbr_key.as_ref().map(|k| format!("{k}.dds"))
+                } else {
+                    None
+                };
+
+                let label = if is_primary {
+                    match &mat.part {
+                        VehiclePart::Body => "Tank Hull / Body".into(),
+                        VehiclePart::Turret => "Tank Turret".into(),
+                        VehiclePart::Gun => "Tank Gun / Mantlet".into(),
+                        VehiclePart::Airframe => "Airframe (_c + _n)".into(),
+                        _ => format!("{} ({:?})", mat.name, mat.part),
+                    }
+                } else {
+                    format!("Stock: {}", mat.name)
+                };
+
                 let slot_idx = self.slots.len();
-                let c_name = mat.color_key.as_ref().map(|k| format!("{k}.dds"));
-                let n_name = mat.pbr_key.as_ref().map(|k| format!("{k}.dds"));
-                self.slots.push(TextureSlot::from_base_textures(
+                let mut slot = TextureSlot::from_base_textures(
                     format!("mat_{}", mat.index),
-                    format!("{} ({:?})", mat.name, mat.part),
+                    label,
                     mat.part.clone(),
                     TextureRole::AlbedoColor,
                     raw_c,
                     raw_n,
-                    c_name,
-                    n_name,
-                ));
+                    c_name.clone(),
+                    n_name.clone(),
+                );
+                slot.is_stock_accessory = !is_primary;
+                self.slots.push(slot);
+                stock_dedup.insert(dedup_key, slot_idx);
                 mat_to_slot[mat.index] = Some(slot_idx);
+                if first_textured_slot.is_none() {
+                    first_textured_slot = Some(slot_idx);
+                }
+
+                if is_primary {
+                    has_primary = true;
+                    if let (Some(base), Some(to_file)) = (color_base, c_name) {
+                        let from = format!("{base}*");
+                        if seen_from.insert(from.to_ascii_lowercase()) {
+                            let (kind, param) = if self.vehicle_kind == SkinVehicleKind::Tank {
+                                (MappingKind::SetTex, Some("camo_skin_tex".into()))
+                            } else {
+                                (MappingKind::ReplaceTex, None)
+                            };
+                            variant_mappings.push(TextureMapping::new(kind, from, to_file, param));
+                        }
+                    }
+                    if let (Some(pbr_key), Some(to_file)) = (&mat.pbr_key, n_name) {
+                        let from = format!("{pbr_key}*");
+                        if seen_from.insert(from.to_ascii_lowercase()) {
+                            variant_mappings.push(TextureMapping::new(
+                                MappingKind::ReplaceTex,
+                                from,
+                                to_file,
+                                None,
+                            ));
+                        }
+                    }
+                }
             }
-            self.material_to_slot = mat_to_slot;
-            self.active_slot = 0;
-        } else {
-            // Auto-bind existing skin slots to the vehicle's materials by part/name
-            let mut mat_to_slot = vec![None; pack.manifest.materials.len()];
-            for mat in &pack.manifest.materials {
-                let matched = self
-                    .slots
+
+            // Fallback: if no material matched primary heuristics, expose the first textured slot
+            if !has_primary
+                && let Some(idx) = first_textured_slot
+                && let Some(slot) = self.slots.get_mut(idx)
+            {
+                slot.is_stock_accessory = false;
+                if let Some(mat) = pack
+                    .manifest
+                    .materials
                     .iter()
-                    .position(|s| s.role == TextureRole::AlbedoColor && s.part == mat.part)
-                    .or_else(|| {
-                        mat.color_key.as_deref().and_then(|ck| {
-                            let ck_l = ck.to_ascii_lowercase();
-                            self.slots.iter().position(|s| {
-                                s.color_filename.as_deref().is_some_and(|f| {
-                                    ck_l.contains(&f.to_ascii_lowercase().replace(".dds", ""))
-                                })
-                            })
+                    .find(|m| mat_to_slot[m.index] == Some(idx))
+                {
+                    let base = mat.color_key.as_deref().map(|k| {
+                        k.split("__")
+                            .next()
+                            .unwrap_or(k)
+                            .split('+')
+                            .next()
+                            .unwrap_or(k)
+                            .to_string()
+                    });
+                    slot.color_filename = base.as_ref().map(|k| format!("{k}.dds"));
+                    slot.normal_filename = mat.pbr_key.as_ref().map(|k| format!("{k}.dds"));
+                    if let (Some(b), Some(to_file)) = (base, slot.color_filename.clone()) {
+                        variant_mappings.push(TextureMapping::new(
+                            MappingKind::ReplaceTex,
+                            format!("{b}*"),
+                            to_file,
+                            None,
+                        ));
+                    }
+                    if let (Some(p), Some(to_file)) = (&mat.pbr_key, slot.normal_filename.clone()) {
+                        variant_mappings.push(TextureMapping::new(
+                            MappingKind::ReplaceTex,
+                            format!("{p}*"),
+                            to_file,
+                            None,
+                        ));
+                    }
+                }
+            }
+
+            if !variant_mappings.is_empty() {
+                self.variants.push(VariantTarget {
+                    variant_id: pack.manifest.model_name.clone(),
+                    skin_name: "user".into(),
+                    mappings: variant_mappings,
+                });
+            }
+
+            self.material_to_slot = mat_to_slot;
+            self.active_slot = self
+                .slots
+                .iter()
+                .position(|s| !s.is_stock_accessory)
+                .unwrap_or(0);
+        } else {
+            // Auto-bind existing skin slots accurately using `.blk` mappings first, then
+            // primary part fallback, and stock accessory textures for unmodified parts.
+            let model_lower = pack.manifest.model_name.to_ascii_lowercase();
+            let preferred_variant = self
+                .variants
+                .iter()
+                .position(|v| v.variant_id.eq_ignore_ascii_case(&pack.manifest.model_name));
+            let user_slot_count = self.slots.len();
+
+            let find_variant_slot = |slots: &[TextureSlot],
+                                     color_base: Option<&str>,
+                                     pbr_base: Option<&str>|
+             -> Option<usize> {
+                let mut order = Vec::with_capacity(self.variants.len());
+                if let Some(idx) = preferred_variant {
+                    order.push(idx);
+                }
+                for i in 0..self.variants.len() {
+                    if Some(i) != preferred_variant {
+                        order.push(i);
+                    }
+                }
+                for vi in order {
+                    let v = &self.variants[vi];
+                    for m in &v.mappings {
+                        let stem = m.from_stem().to_ascii_lowercase();
+                        let matched_mapping = (m.role == TextureRole::AlbedoColor
+                            && color_base.is_some_and(|b| b.starts_with(&stem)))
+                            || (m.role == TextureRole::PackedNormal
+                                && pbr_base.is_some_and(|b| b.starts_with(&stem)));
+                        if !matched_mapping {
+                            continue;
+                        }
+                        if let Some(slot_idx) = slots.iter().position(|s| {
+                            !s.is_stock_accessory
+                                && (s
+                                    .color_filename
+                                    .as_deref()
+                                    .is_some_and(|f| f.eq_ignore_ascii_case(&m.to))
+                                    || s.normal_filename
+                                        .as_deref()
+                                        .is_some_and(|f| f.eq_ignore_ascii_case(&m.to)))
+                        }) {
+                            return Some(slot_idx);
+                        }
+                    }
+                }
+                None
+            };
+
+            let mut mat_to_slot = vec![None; pack.manifest.materials.len()];
+            let mut stock_cache: HashMap<(Option<String>, Option<String>), usize> = HashMap::new();
+
+            for mat in &pack.manifest.materials {
+                if is_hidden_fx_material(mat) {
+                    continue;
+                }
+                let color_base = mat.color_key.as_deref().map(|k| {
+                    k.split("__")
+                        .next()
+                        .unwrap_or(k)
+                        .split('+')
+                        .next()
+                        .unwrap_or(k)
+                        .to_ascii_lowercase()
+                });
+                let pbr_base = mat.pbr_key.as_deref().map(str::to_ascii_lowercase);
+
+                let matched = find_variant_slot(
+                    &self.slots[..user_slot_count],
+                    color_base.as_deref(),
+                    pbr_base.as_deref(),
+                )
+                .or_else(|| {
+                    if matches!(
+                        mat.part,
+                        VehiclePart::Body | VehiclePart::Turret | VehiclePart::Gun
+                    ) {
+                        self.slots[..user_slot_count].iter().position(|s| {
+                            !s.is_stock_accessory
+                                && s.role == TextureRole::AlbedoColor
+                                && s.part == mat.part
                         })
-                    })
-                    .or(Some(self.active_slot));
-                mat_to_slot[mat.index] = matched;
+                    } else if mat.part == VehiclePart::Airframe
+                        && (color_base
+                            .as_deref()
+                            .is_some_and(|b| b.starts_with(&model_lower))
+                            || pbr_base
+                                .as_deref()
+                                .is_some_and(|b| b.starts_with(&model_lower)))
+                    {
+                        self.slots[..user_slot_count]
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, s)| {
+                                !s.is_stock_accessory
+                                    && s.role == TextureRole::AlbedoColor
+                                    && s.part == VehiclePart::Airframe
+                            })
+                            .max_by_key(|(_, s)| u64::from(s.width) * u64::from(s.height))
+                            .map(|(i, _)| i)
+                    } else {
+                        None
+                    }
+                });
+
+                if let Some(slot_idx) = matched {
+                    mat_to_slot[mat.index] = Some(slot_idx);
+                    continue;
+                }
+
+                // Unmodified vehicle part (pylons, weapon pods, internal bays, tracks, MG34):
+                // bind its stock textures read-only so it renders cleanly instead of reusing the airframe skin.
+                let cache_key = (
+                    mat.raw_color_png.clone().or_else(|| mat.color_png.clone()),
+                    mat.raw_normal_png.clone(),
+                );
+                if let Some(&cached_idx) = stock_cache.get(&cache_key) {
+                    mat_to_slot[mat.index] = Some(cached_idx);
+                    continue;
+                }
+                let raw_c = mat
+                    .raw_color_png
+                    .as_deref()
+                    .or(mat.color_png.as_deref())
+                    .and_then(|k| pack.textures.get(k));
+                let raw_n = mat
+                    .raw_normal_png
+                    .as_deref()
+                    .and_then(|k| pack.textures.get(k));
+                if raw_c.is_some() || raw_n.is_some() {
+                    let slot_idx = self.slots.len();
+                    let mut stock_slot = TextureSlot::from_base_textures(
+                        format!("stock_mat_{}", mat.index),
+                        format!("Stock: {}", mat.name),
+                        mat.part.clone(),
+                        TextureRole::AlbedoColor,
+                        raw_c,
+                        raw_n,
+                        None,
+                        None,
+                    );
+                    stock_slot.is_stock_accessory = true;
+                    self.slots.push(stock_slot);
+                    stock_cache.insert(cache_key, slot_idx);
+                    mat_to_slot[mat.index] = Some(slot_idx);
+                }
             }
             self.material_to_slot = mat_to_slot;
         }
@@ -1815,6 +2242,9 @@ impl SkinProject {
     pub fn bake_all_slot_maps(&mut self, max_dim: u32, ao_rays: u32) -> usize {
         let mut baked_count = 0usize;
         for slot_idx in 0..self.slots.len() {
+            if self.slots[slot_idx].is_stock_accessory {
+                continue;
+            }
             let mats: Vec<usize> = self
                 .material_to_slot
                 .iter()
@@ -1846,31 +2276,55 @@ impl SkinProject {
         mirror_x: bool,
         span_all_parts: bool,
     ) -> Option<Vec<usize>> {
+        self.project_decal_3d_impl(ray, name, image, mirror_x, span_all_parts, true)
+    }
+
+    /// Same as [`Self::project_decal_3d`] but skips the initial `recomposite()` so callers that
+    /// immediately override `size_m` / `depth_m` / `rotation_deg` / PBR channels only recomposite once.
+    pub fn project_decal_3d_deferred(
+        &mut self,
+        ray: Ray,
+        name: &str,
+        image: RgbaTexture,
+        mirror_x: bool,
+        span_all_parts: bool,
+    ) -> Option<Vec<usize>> {
+        self.project_decal_3d_impl(ray, name, image, mirror_x, span_all_parts, false)
+    }
+
+    fn project_decal_3d_impl(
+        &mut self,
+        ray: Ray,
+        name: &str,
+        image: RgbaTexture,
+        mirror_x: bool,
+        span_all_parts: bool,
+        recomposite_now: bool,
+    ) -> Option<Vec<usize>> {
         let (hit_slot, pos, nrm, _) = self.pick_3d(ray)?;
 
         // Collect target slots: either just the clicked part, or every bound painted vehicle part
-        let target_slots: Vec<usize> = if span_all_parts {
-            let mut set = std::collections::BTreeSet::new();
-            set.insert(hit_slot);
-            for slot_idx in self.material_to_slot.iter().flatten().copied() {
-                if self
-                    .slots
-                    .get(slot_idx)
-                    .is_some_and(|s| s.role == TextureRole::AlbedoColor)
-                {
-                    set.insert(slot_idx);
+        let target_slots: Vec<usize> =
+            if span_all_parts {
+                let mut set = std::collections::BTreeSet::new();
+                set.insert(hit_slot);
+                for slot_idx in self.material_to_slot.iter().flatten().copied() {
+                    if self.slots.get(slot_idx).is_some_and(|s| {
+                        !s.is_stock_accessory && s.role == TextureRole::AlbedoColor
+                    }) {
+                        set.insert(slot_idx);
+                    }
                 }
-            }
-            set.into_iter().collect()
-        } else {
-            vec![hit_slot]
-        };
+                set.into_iter().collect()
+            } else {
+                vec![hit_slot]
+            };
 
         let any_missing_bake = target_slots
             .iter()
             .any(|&idx| self.slots.get(idx).is_some_and(|s| s.baked_maps.is_none()));
         if any_missing_bake {
-            self.bake_all_slot_maps(512, 8);
+            self.bake_all_slot_maps(1024, 8);
         }
 
         let group_id = if target_slots.len() > 1 {
@@ -1883,27 +2337,40 @@ impl SkinProject {
 
         let (lo, hi) = self.mesh.bounds();
         let default_size = ((hi - lo).length() * 0.22).max(0.15);
+        let shared_img = Arc::new(image);
 
         for &slot_idx in &target_slots {
             self.push_undo_for_slot(slot_idx);
-            let layer = SkinLayer::new_projected_decal_3d(
+            let mut layer = SkinLayer::new_projected_decal_3d(
                 if group_id.is_some() {
                     format!("3D Decal (Linked): {name}")
                 } else {
                     format!("3D Decal: {name}")
                 },
                 name,
-                image.clone(),
+                RgbaTexture {
+                    width: shared_img.width,
+                    height: shared_img.height,
+                    data: Vec::new(),
+                },
                 pos,
                 nrm,
                 default_size,
                 mirror_x,
                 group_id,
             );
+            if let SkinLayerKind::ProjectedDecal3D {
+                image: img_slot, ..
+            } = &mut layer.kind
+            {
+                *img_slot = Arc::clone(&shared_img);
+            }
             if let Some(slot) = self.slots.get_mut(slot_idx) {
                 slot.layers.push(layer);
                 slot.active_layer = Some(slot.layers.len() - 1);
-                slot.recomposite();
+                if recomposite_now {
+                    slot.recomposite();
+                }
             }
         }
         self.active_slot = hit_slot;
@@ -2320,6 +2787,9 @@ impl SkinProject {
 
         let mut renamed_files: BTreeMap<String, String> = BTreeMap::new();
         for slot in &self.slots {
+            if slot.is_stock_accessory {
+                continue;
+            }
             if let Some(ref c_name) = slot.color_filename {
                 let target_name = swap_extension(c_name, ext);
                 let out_path = out_dir.join(&target_name);
@@ -2452,6 +2922,7 @@ impl SkinProject {
             slots: self
                 .slots
                 .iter()
+                .filter(|s| !s.is_stock_accessory)
                 .map(|s| SavedSlot {
                     id: &s.id,
                     label: &s.label,
@@ -2469,7 +2940,12 @@ impl SkinProject {
         zip.start_file("project.json", opts)?;
         serde_json::to_writer_pretty(&mut zip, &saved)?;
 
-        for (i, slot) in self.slots.iter().enumerate() {
+        for (i, slot) in self
+            .slots
+            .iter()
+            .filter(|s| !s.is_stock_accessory)
+            .enumerate()
+        {
             let c_tex = slot.export_color_texture()?;
             write_png_zip(&mut zip, &format!("slots/slot{i}_c.png"), &c_tex, opts)?;
             let n_tex = slot.export_dagor_normal_texture()?;
@@ -2598,14 +3074,16 @@ fn sample_bilinear_rgba(img: &RgbaTexture, x: f32, y: f32) -> [u8; 4] {
     let y0 = y.floor() as i32;
     let fx = x - x0 as f32;
     let fy = y - y0 as f32;
+    // Sample in premultiplied alpha space so white/silver text & outlines never get dark fringes
     let get = |xi: i32, yi: i32| -> [f32; 4] {
         let xc = xi.clamp(0, w - 1) as usize;
         let yc = yi.clamp(0, h - 1) as usize;
         let o = (yc * img.width as usize + xc) * 4;
+        let a = f32::from(img.data[o + 3]) / 255.0;
         [
-            f32::from(img.data[o]),
-            f32::from(img.data[o + 1]),
-            f32::from(img.data[o + 2]),
+            f32::from(img.data[o]) * a,
+            f32::from(img.data[o + 1]) * a,
+            f32::from(img.data[o + 2]) * a,
             f32::from(img.data[o + 3]),
         ]
     };
@@ -2613,11 +3091,47 @@ fn sample_bilinear_rgba(img: &RgbaTexture, x: f32, y: f32) -> [u8; 4] {
     let b = get(x0 + 1, y0);
     let c = get(x0, y0 + 1);
     let d = get(x0 + 1, y0 + 1);
-    std::array::from_fn(|k| {
+    let lerp = |k: usize| {
         let top = a[k] + (b[k] - a[k]) * fx;
         let bot = c[k] + (d[k] - c[k]) * fx;
-        (top + (bot - top) * fy).round().clamp(0.0, 255.0) as u8
-    })
+        top + (bot - top) * fy
+    };
+    let out_a = lerp(3);
+    if out_a <= 0.5 {
+        return [0, 0, 0, 0];
+    }
+    let inv_a = 255.0 / out_a;
+    [
+        (lerp(0) * inv_a).round().clamp(0.0, 255.0) as u8,
+        (lerp(1) * inv_a).round().clamp(0.0, 255.0) as u8,
+        (lerp(2) * inv_a).round().clamp(0.0, 255.0) as u8,
+        out_a.round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+fn sample_decal_supersampled(img: &RgbaTexture, x: f32, y: f32, du: f32, dv: f32) -> [u8; 4] {
+    // Rotated 2x2 sub-sample grid in premultiplied RGBA to keep downscaled decals razor sharp
+    const OFFSETS: [(f32, f32); 4] = [(-0.28, -0.14), (0.14, -0.28), (0.28, 0.14), (-0.14, 0.28)];
+    let mut acc = [0.0f32; 4];
+    for (ox, oy) in OFFSETS {
+        let s = sample_bilinear_rgba(img, x + ox * du, y + oy * dv);
+        let a = f32::from(s[3]) / 255.0;
+        acc[0] += f32::from(s[0]) * a;
+        acc[1] += f32::from(s[1]) * a;
+        acc[2] += f32::from(s[2]) * a;
+        acc[3] += f32::from(s[3]);
+    }
+    let out_a = acc[3] * 0.25;
+    if out_a <= 0.5 {
+        return [0, 0, 0, 0];
+    }
+    let inv_a = 255.0 / acc[3];
+    [
+        (acc[0] * inv_a).round().clamp(0.0, 255.0) as u8,
+        (acc[1] * inv_a).round().clamp(0.0, 255.0) as u8,
+        (acc[2] * inv_a).round().clamp(0.0, 255.0) as u8,
+        out_a.round().clamp(0.0, 255.0) as u8,
+    ]
 }
 
 fn hash2(x: i32, y: i32, seed: u32) -> f32 {
@@ -2712,6 +3226,29 @@ fn eval_camo_preset(preset: CamoPreset, x: f32, y: f32, seed: u32) -> [u8; 3] {
     }
 }
 
+/// Normalize a Dagor `.blk` `from` wildcard so matching `_c` and `_n` pairs share one slot key
+/// while distinct sub-parts (e.g., `saab_ja37_interior_c*` vs `saab_ja37d_c*`) never collide.
+fn mapping_pair_stem(from: &str) -> String {
+    let s = from.trim_end_matches('*').to_ascii_lowercase();
+    for suffix in ["_camo_c", "_c", "_n", "_a"] {
+        if let Some(base) = s.strip_suffix(suffix) {
+            return base.to_string();
+        }
+    }
+    s
+}
+
+/// Returns `true` for FX, flame, propeller-blur, null-helper, or blended glass materials that
+/// must be skipped in the opaque PBR viewport instead of rendered with solid paint textures.
+fn is_hidden_fx_material(mat: &VehicleMaterialSlot) -> bool {
+    let name = mat.name.to_ascii_lowercase();
+    name.contains("dynamic_null")
+        || name.contains("aces_weapon_fire")
+        || name.contains("propeller_")
+        || (mat.alpha == MaterialAlphaMode::Blend
+            && (mat.color_key.is_none() || name.contains("glass")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2761,5 +3298,93 @@ mod tests {
             &reloaded.slots[0].composited_albedo_rgba[center..center + 4],
             &[255, 0, 0, 0]
         );
+    }
+
+    #[test]
+    fn mapping_pair_stem_and_hidden_fx_material_rules() {
+        assert_eq!(mapping_pair_stem("saab_ja37_camo_c*"), "saab_ja37");
+        assert_eq!(mapping_pair_stem("saab_ja37_n*"), "saab_ja37");
+        assert_eq!(mapping_pair_stem("saab_ja37d_c*"), "saab_ja37d");
+        assert_eq!(mapping_pair_stem("saab_ja37d_n*"), "saab_ja37d");
+        assert_eq!(
+            mapping_pair_stem("saab_ja37_interior_c*"),
+            "saab_ja37_interior"
+        );
+        assert_eq!(mapping_pair_stem("x_gauge_glass_c*"), "x_gauge_glass");
+        assert_eq!(
+            mapping_pair_stem("stug_40_ausf_g_addarmor_c*"),
+            "stug_40_ausf_g_addarmor"
+        );
+        assert_eq!(
+            mapping_pair_stem("stuh_iii_ausf_g_addarmor_c*"),
+            "stuh_iii_ausf_g_addarmor"
+        );
+
+        let make_mat =
+            |name: &str, alpha: MaterialAlphaMode, color_key: Option<&str>| VehicleMaterialSlot {
+                index: 0,
+                name: name.into(),
+                part: VehiclePart::Airframe,
+                color_key: color_key.map(str::to_string),
+                pbr_key: None,
+                double_sided: false,
+                alpha,
+                color_png: None,
+                raw_color_png: None,
+                raw_normal_png: None,
+                normal_gl_png: None,
+                metal_rough_png: None,
+            };
+
+        assert!(is_hidden_fx_material(&make_mat(
+            "matR8_aces_weapon_fire",
+            MaterialAlphaMode::Blend,
+            Some("jet_flame_diamonds")
+        )));
+        assert!(is_hidden_fx_material(&make_mat(
+            "matR16_dynamic_null",
+            MaterialAlphaMode::Opaque,
+            None
+        )));
+        assert!(is_hidden_fx_material(&make_mat(
+            "matR1_dynamic_glass_chrome",
+            MaterialAlphaMode::Blend,
+            None
+        )));
+        assert!(is_hidden_fx_material(&make_mat(
+            "matR14_propeller_front",
+            MaterialAlphaMode::Opaque,
+            Some("multi_blade_slow_propmask")
+        )));
+        assert!(!is_hidden_fx_material(&make_mat(
+            "matR0_dynamic_masked_chrome_bump",
+            MaterialAlphaMode::Opaque,
+            Some("saab_ja37di_c")
+        )));
+
+        // End-to-end check against real local samples if present
+        let skin_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../samples/skins/ja37di");
+        let wtveh_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../samples/models/saab_ja37di.wtveh");
+        if skin_dir.is_dir() && wtveh_path.is_file() {
+            let mut proj = SkinProject::open_skin_folder(&skin_dir).expect("open ja37di");
+            assert_eq!(proj.vehicle_kind, SkinVehicleKind::Aircraft);
+            assert!(!proj.camo_preview.enabled);
+            let active = &proj.slots[proj.active_slot];
+            assert_eq!((active.width, active.height), (4096, 4096));
+            assert_eq!(active.color_filename.as_deref(), Some("saab_ja37d_c.dds"));
+
+            proj.attach_vehicle_pack(&wtveh_path)
+                .expect("attach saab_ja37di.wtveh");
+            assert_eq!(proj.vehicle_kind, SkinVehicleKind::Aircraft);
+            assert!(!proj.camo_preview.enabled);
+            assert_eq!(proj.material_to_slot[8], None); // jet_flame_diamonds FX
+            assert_eq!(proj.material_to_slot[16], None); // dynamic_null
+            assert_eq!(proj.material_to_slot[0], Some(proj.active_slot)); // airframe
+            assert_eq!(proj.material_to_slot[17], Some(proj.active_slot)); // skinned airframe
+            assert_eq!(proj.slots[proj.material_to_slot[0].unwrap()].width, 4096);
+            // Weapon pods must NOT bind to the airframe slot
+            assert_ne!(proj.material_to_slot[10], Some(proj.active_slot));
+        }
     }
 }

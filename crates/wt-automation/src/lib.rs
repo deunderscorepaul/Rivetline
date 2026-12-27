@@ -18,7 +18,8 @@ use serde_json::{Value, json};
 use texturecraft_geom::Ray;
 use wt_dds::{ExportFormat, ExportOptions, read_texture};
 use wt_project::{
-    BrushSettings, CamoPreset, SkinLayer, SkinLayerKind, SkinProject, VariantTarget, WeatheringKind,
+    BrushSettings, CamoPreset, SkinLayer, SkinLayerKind, SkinProject, TextAlign, TextStyle,
+    VariantTarget, WeatheringKind, render_text_rgba,
 };
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -167,6 +168,83 @@ impl AgentSession {
                 }),
             ),
             tool_def(
+                "mesh_raycast",
+                "Cast a 3D ray against the attached vehicle mesh and return the exact hit world position, surface normal, slot index, and UV.",
+                json!({
+                    "type": "object",
+                    "required": ["origin", "dir"],
+                    "properties": {
+                        "origin": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                        "dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+                    }
+                }),
+            ),
+            tool_def(
+                "text_stamp_uv",
+                "Render razor-sharp anti-aliased vector text with optional outer outline & drop shadow and stamp it as a non-destructive 2D UV decal layer.",
+                json!({
+                    "type": "object",
+                    "required": ["text"],
+                    "properties": {
+                        "slot_index": { "type": "integer", "minimum": 0 },
+                        "text": { "type": "string" },
+                        "name": { "type": "string" },
+                        "font": { "type": "string", "default": "impact" },
+                        "font_size_px": { "type": "number", "default": 180.0 },
+                        "fill_color": { "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 4 },
+                        "outline_color": { "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 4 },
+                        "outline_width_px": { "type": "number", "default": 14.0 },
+                        "shadow_color": { "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 4 },
+                        "shadow_offset_px": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+                        "letter_spacing_px": { "type": "number", "default": 4.0 },
+                        "italic_deg": { "type": "number", "default": 0.0 },
+                        "align": { "type": "string", "enum": ["left", "center", "right"], "default": "center" },
+                        "center_uv": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+                        "scale_uv": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+                        "rotation_deg": { "type": "number", "default": 0.0 },
+                        "opacity": { "type": "number", "default": 1.0 },
+                        "block_tank_camo": { "type": "boolean", "default": true },
+                        "override_roughness": { "type": "integer", "minimum": 0, "maximum": 255 },
+                        "override_metallic": { "type": "integer", "minimum": 0, "maximum": 255 }
+                    }
+                }),
+            ),
+            tool_def(
+                "text_project_3d",
+                "Render razor-sharp anti-aliased vector text with optional outer outline & drop shadow and project it in true 3D frustum space across UV seams.",
+                json!({
+                    "type": "object",
+                    "required": ["text", "origin", "dir"],
+                    "properties": {
+                        "text": { "type": "string" },
+                        "name": { "type": "string" },
+                        "font": { "type": "string", "default": "impact" },
+                        "font_size_px": { "type": "number", "default": 180.0 },
+                        "fill_color": { "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 4 },
+                        "outline_color": { "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 4 },
+                        "outline_width_px": { "type": "number", "default": 14.0 },
+                        "shadow_color": { "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 4 },
+                        "shadow_offset_px": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+                        "letter_spacing_px": { "type": "number", "default": 4.0 },
+                        "italic_deg": { "type": "number", "default": 0.0 },
+                        "align": { "type": "string", "enum": ["left", "center", "right"], "default": "center" },
+                        "origin": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                        "dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                        "size_m": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+                        "height_m": { "type": "number", "description": "Aspect-locked physical text height in meters (ignored if size_m is given)" },
+                        "depth_m": { "type": "number" },
+                        "angle_cutoff_deg": { "type": "number", "default": 72.0 },
+                        "rotation_deg": { "type": "number", "default": 0.0 },
+                        "opacity": { "type": "number", "default": 1.0 },
+                        "mirror_x": { "type": "boolean", "default": false },
+                        "span_all_parts": { "type": "boolean", "default": false },
+                        "block_tank_camo": { "type": "boolean", "default": true },
+                        "override_roughness": { "type": "integer", "minimum": 0, "maximum": 255 },
+                        "override_metallic": { "type": "integer", "minimum": 0, "maximum": 255 }
+                    }
+                }),
+            ),
+            tool_def(
                 "decal_stamp_uv",
                 "Load an image (PNG/WEBP/TGA/JPG) and place a non-destructive 2D UV decal layer on a TextureSlot.",
                 json!({
@@ -204,7 +282,9 @@ impl AgentSession {
                         "opacity": { "type": "number", "default": 1.0 },
                         "mirror_x": { "type": "boolean", "default": false },
                         "span_all_parts": { "type": "boolean", "default": true },
-                        "block_tank_camo": { "type": "boolean", "default": true }
+                        "block_tank_camo": { "type": "boolean", "default": true },
+                        "override_roughness": { "type": "integer", "minimum": 0, "maximum": 255 },
+                        "override_metallic": { "type": "integer", "minimum": 0, "maximum": 255 }
                     }
                 }),
             ),
@@ -457,6 +537,192 @@ impl AgentSession {
                 let hit = self.project.paint_3d(ray, brush);
                 Ok(json!({ "hit": hit }))
             }
+            "mesh_raycast" => {
+                let origin = parse_vec3(
+                    args.get("origin")
+                        .ok_or_else(|| anyhow!("missing `origin`"))?,
+                )?;
+                let dir = parse_vec3(args.get("dir").ok_or_else(|| anyhow!("missing `dir`"))?)?
+                    .normalize_or(Vec3::NEG_Z);
+                if let Some((slot_idx, pos, nrm, uv)) = self.project.pick_3d(Ray { origin, dir }) {
+                    Ok(json!({
+                        "hit": true,
+                        "slot_index": slot_idx,
+                        "world_pos": pos.to_array(),
+                        "world_normal": nrm.to_array(),
+                        "uv": uv.to_array()
+                    }))
+                } else {
+                    Ok(json!({ "hit": false }))
+                }
+            }
+            "text_stamp_uv" => {
+                let slot_idx = opt_slot(&self.project, args);
+                let text = req_str(args, "text")?;
+                let style = parse_text_style(args);
+                let img = render_text_rgba(text, &style)?;
+                let tw = img.width;
+                let th = img.height;
+                let aspect = (tw as f32 / th.max(1) as f32).clamp(0.1, 20.0);
+                let label = args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("Text: {text}"));
+                let center = args
+                    .get("center_uv")
+                    .map(parse_vec2)
+                    .transpose()?
+                    .unwrap_or(Vec2::splat(0.5));
+                let mut layer = SkinLayer::new_decal(label, text, img, center.to_array());
+                if let Some(op) = args.get("opacity").and_then(Value::as_f64) {
+                    layer.opacity = (op as f32).clamp(0.0, 1.0);
+                }
+                if let SkinLayerKind::Decal {
+                    scale_uv,
+                    rotation_deg,
+                    block_tank_camo,
+                    override_roughness,
+                    override_metallic,
+                    ..
+                } = &mut layer.kind
+                {
+                    if let Some(sc) = args.get("scale_uv") {
+                        *scale_uv = parse_vec2(sc)?.to_array();
+                    } else {
+                        let h = 0.12f32;
+                        *scale_uv = [(h * aspect).min(0.95), h];
+                    }
+                    if let Some(rot) = args.get("rotation_deg").and_then(Value::as_f64) {
+                        *rotation_deg = rot as f32;
+                    }
+                    if let Some(blk) = args.get("block_tank_camo").and_then(Value::as_bool) {
+                        *block_tank_camo = blk;
+                    }
+                    if let Some(r) = args.get("override_roughness").and_then(Value::as_u64) {
+                        *override_roughness = Some(r.min(255) as u8);
+                    }
+                    if let Some(m) = args.get("override_metallic").and_then(Value::as_u64) {
+                        *override_metallic = Some(m.min(255) as u8);
+                    }
+                }
+                self.project.push_undo_for_slot(slot_idx);
+                let slot = self
+                    .project
+                    .slots
+                    .get_mut(slot_idx)
+                    .ok_or_else(|| anyhow!("invalid slot_index {slot_idx}"))?;
+                slot.layers.push(layer);
+                let layer_idx = slot.layers.len() - 1;
+                slot.active_layer = Some(layer_idx);
+                slot.recomposite();
+                Ok(json!({
+                    "slot_index": slot_idx,
+                    "layer_index": layer_idx,
+                    "rendered_size": [tw, th]
+                }))
+            }
+            "text_project_3d" => {
+                let text = req_str(args, "text")?;
+                let style = parse_text_style(args);
+                let img = render_text_rgba(text, &style)?;
+                let tw = img.width;
+                let th = img.height;
+                let aspect = (tw as f32 / th.max(1) as f32).clamp(0.1, 20.0);
+                let name = args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("Text: {text}"));
+                let origin = parse_vec3(
+                    args.get("origin")
+                        .ok_or_else(|| anyhow!("missing `origin`"))?,
+                )?;
+                let dir = parse_vec3(args.get("dir").ok_or_else(|| anyhow!("missing `dir`"))?)?
+                    .normalize_or(Vec3::NEG_Z);
+                let mirror_x = args
+                    .get("mirror_x")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let span_all = args
+                    .get("span_all_parts")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let Some(affected_slots) = self.project.project_decal_3d_deferred(
+                    Ray { origin, dir },
+                    &name,
+                    img,
+                    mirror_x,
+                    span_all,
+                ) else {
+                    bail!("3D raycast missed the vehicle mesh");
+                };
+
+                let primary_slot = self.project.active_slot;
+                if let Some(slot) = self.project.slots.get_mut(primary_slot) {
+                    if let Some(layer_idx) = slot.active_layer {
+                        if let Some(layer) = slot.layers.get_mut(layer_idx) {
+                            if let Some(op) = args.get("opacity").and_then(Value::as_f64) {
+                                layer.opacity = (op as f32).clamp(0.0, 1.0);
+                            }
+                            if let SkinLayerKind::ProjectedDecal3D {
+                                size_m,
+                                depth_m,
+                                angle_cutoff_deg,
+                                rotation_deg,
+                                block_tank_camo,
+                                override_roughness,
+                                override_metallic,
+                                ..
+                            } = &mut layer.kind
+                            {
+                                if let Some(sz) = args.get("size_m") {
+                                    *size_m = parse_vec2(sz)?.to_array();
+                                } else if let Some(hm) =
+                                    args.get("height_m").and_then(Value::as_f64)
+                                {
+                                    let h = (hm as f32).max(0.02);
+                                    *size_m = [h * aspect, h];
+                                }
+                                if let Some(d) = args.get("depth_m").and_then(Value::as_f64) {
+                                    *depth_m = d as f32;
+                                }
+                                if let Some(a) =
+                                    args.get("angle_cutoff_deg").and_then(Value::as_f64)
+                                {
+                                    *angle_cutoff_deg = a as f32;
+                                }
+                                if let Some(r) = args.get("rotation_deg").and_then(Value::as_f64) {
+                                    *rotation_deg = r as f32;
+                                }
+                                if let Some(b) =
+                                    args.get("block_tank_camo").and_then(Value::as_bool)
+                                {
+                                    *block_tank_camo = b;
+                                }
+                                if let Some(r) =
+                                    args.get("override_roughness").and_then(Value::as_u64)
+                                {
+                                    *override_roughness = Some(r.min(255) as u8);
+                                }
+                                if let Some(m) =
+                                    args.get("override_metallic").and_then(Value::as_u64)
+                                {
+                                    *override_metallic = Some(m.min(255) as u8);
+                                }
+                            }
+                        }
+                        slot.recomposite();
+                        self.project
+                            .sync_linked_decal_group(primary_slot, layer_idx);
+                    }
+                }
+                Ok(json!({
+                    "projected_slots": affected_slots,
+                    "rendered_size": [tw, th],
+                    "aspect": aspect
+                }))
+            }
             "decal_stamp_uv" => {
                 let slot_idx = opt_slot(&self.project, args);
                 let img_path = req_str(args, "image_path")?;
@@ -548,7 +814,7 @@ impl AgentSession {
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
 
-                let Some(affected_slots) = self.project.project_decal_3d(
+                let Some(affected_slots) = self.project.project_decal_3d_deferred(
                     Ray { origin, dir },
                     &name,
                     img,
@@ -572,6 +838,8 @@ impl AgentSession {
                                 angle_cutoff_deg,
                                 rotation_deg,
                                 block_tank_camo,
+                                override_roughness,
+                                override_metallic,
                                 ..
                             } = &mut layer.kind
                             {
@@ -593,6 +861,16 @@ impl AgentSession {
                                     args.get("block_tank_camo").and_then(Value::as_bool)
                                 {
                                     *block_tank_camo = b;
+                                }
+                                if let Some(r) =
+                                    args.get("override_roughness").and_then(Value::as_u64)
+                                {
+                                    *override_roughness = Some(r.min(255) as u8);
+                                }
+                                if let Some(m) =
+                                    args.get("override_metallic").and_then(Value::as_u64)
+                                {
+                                    *override_metallic = Some(m.min(255) as u8);
                                 }
                             }
                         }
@@ -647,7 +925,7 @@ impl AgentSession {
                         .get(slot_idx)
                         .is_some_and(|s| s.baked_maps.is_none())
                 {
-                    self.project.bake_all_slot_maps(512, 8);
+                    self.project.bake_all_slot_maps(1024, 8);
                 }
                 self.project.push_undo_for_slot(slot_idx);
                 let slot = self
@@ -676,7 +954,7 @@ impl AgentSession {
                     .get(slot_idx)
                     .is_some_and(|s| s.baked_maps.is_none())
                 {
-                    self.project.bake_all_slot_maps(512, 12);
+                    self.project.bake_all_slot_maps(1024, 12);
                 }
                 let mut layer = SkinLayer::new_smart_weathering(kind);
                 if let Some(op) = args.get("opacity").and_then(Value::as_f64) {
@@ -1127,6 +1405,60 @@ fn parse_vec3(v: &Value) -> Result<Vec3> {
         arr[1].as_f64().ok_or_else(|| anyhow!("invalid f32"))? as f32,
         arr[2].as_f64().ok_or_else(|| anyhow!("invalid f32"))? as f32,
     ))
+}
+
+fn parse_rgba_opt(v: &Value) -> Option<[u8; 4]> {
+    let arr = v.as_array()?;
+    if arr.len() != 3 && arr.len() != 4 {
+        return None;
+    }
+    let r = arr[0].as_u64()?.min(255) as u8;
+    let g = arr[1].as_u64()?.min(255) as u8;
+    let b = arr[2].as_u64()?.min(255) as u8;
+    let a = if arr.len() == 4 {
+        arr[3].as_u64()?.min(255) as u8
+    } else {
+        255
+    };
+    Some([r, g, b, a])
+}
+
+fn parse_text_style(args: &Value) -> TextStyle {
+    let mut style = TextStyle::default();
+    if let Some(f) = args.get("font").and_then(Value::as_str) {
+        style.font = f.to_string();
+    }
+    if let Some(sz) = args.get("font_size_px").and_then(Value::as_f64) {
+        style.font_size_px = sz as f32;
+    }
+    if let Some(c) = args.get("fill_color").and_then(parse_rgba_opt) {
+        style.fill_color = c;
+    }
+    if let Some(c) = args.get("outline_color").and_then(parse_rgba_opt) {
+        style.outline_color = c;
+    }
+    if let Some(w) = args.get("outline_width_px").and_then(Value::as_f64) {
+        style.outline_width_px = w as f32;
+    }
+    if let Some(c) = args.get("shadow_color").and_then(parse_rgba_opt) {
+        style.shadow_color = c;
+    }
+    if let Some(off) = args
+        .get("shadow_offset_px")
+        .and_then(|v| parse_vec2(v).ok())
+    {
+        style.shadow_offset_px = off.to_array();
+    }
+    if let Some(ls) = args.get("letter_spacing_px").and_then(Value::as_f64) {
+        style.letter_spacing_px = ls as f32;
+    }
+    if let Some(it) = args.get("italic_deg").and_then(Value::as_f64) {
+        style.italic_deg = it as f32;
+    }
+    if let Some(al) = args.get("align").and_then(Value::as_str) {
+        style.align = TextAlign::from_str_name(al);
+    }
+    style
 }
 
 fn parse_rgb(v: &Value) -> Result<[u8; 3]> {

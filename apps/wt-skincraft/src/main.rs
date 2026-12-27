@@ -20,7 +20,7 @@ use wt_blk::{MappingKind, SkinVehicleKind, TextureMapping};
 use wt_dds::{ExportFormat, ExportOptions, RgbaTexture, read_texture};
 use wt_project::{
     BrushSettings, CamoPreset, LayerBlendMode, ShapeKind, SkinLayer, SkinLayerKind, SkinProject,
-    VariantTarget, WeatheringKind,
+    TextAlign, TextStyle, VariantTarget, WeatheringKind, available_font_presets, render_text_rgba,
 };
 use wt_viewport::{ViewMode, ViewportRenderer, ViewportSyncState};
 
@@ -34,6 +34,7 @@ enum ActiveTool {
     Line,
     Shape,
     DecalStamp,
+    Text,
 }
 
 impl ActiveTool {
@@ -65,6 +66,12 @@ const QUICK_SWATCHES: [[u8; 3]; 16] = [
 struct PendingDecal {
     name: String,
     image: RgbaTexture,
+}
+
+struct StartupOptions {
+    capture_dir: Option<PathBuf>,
+    skin_dir: Option<PathBuf>,
+    vehicle_path: Option<PathBuf>,
 }
 
 struct DemoCaptureState {
@@ -107,6 +114,14 @@ struct WtSkinCraftApp {
     decal_mirror_x: bool,
     /// Project 3D decals across all bound vehicle parts (e.g. hull + turret + gun) in lockstep.
     decal_span_all_parts: bool,
+    /// Vector text tool styling state.
+    text_input: String,
+    text_font: String,
+    text_size_px: f32,
+    text_outline_px: f32,
+    text_outline_color: [u8; 3],
+    text_spacing_px: f32,
+    text_italic_deg: f32,
     /// Last `UserSkins` folder exported to (enables one-click `Cmd/Ctrl+E` quick re-export).
     last_export_dir: Option<PathBuf>,
     /// Cached egui 2D preview texture for the active slot `(slot_idx, revision, view_mode, handle)`.
@@ -123,7 +138,7 @@ struct WtSkinCraftApp {
 }
 
 impl WtSkinCraftApp {
-    fn new(cc: &eframe::CreationContext<'_>, capture_dir: Option<PathBuf>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, startup: StartupOptions) -> Self {
         if let Some(render_state) = &cc.wgpu_render_state {
             ViewportRenderer::register(render_state);
         }
@@ -133,7 +148,7 @@ impl WtSkinCraftApp {
 
         // Always start instantly in memory — never block the macOS AppKit launch thread reading
         // large 4K DDS files (especially if iCloud Drive offloaded `samples/` as `dataless` stubs).
-        let (project, active_tool, status_line) = if capture_dir.is_some() {
+        let (project, active_tool, mut status_line) = if startup.capture_dir.is_some() {
             (
                 build_copyright_safe_demo_project(),
                 ActiveTool::Brush,
@@ -155,13 +170,56 @@ impl WtSkinCraftApp {
         // Frame the front face where UV (0.5, 0.48) sits on the material ball
         camera.set_angles(std::f32::consts::PI + 0.45, 0.28);
 
-        let demo_capture = capture_dir.map(|out_dir| DemoCaptureState {
+        let demo_capture = startup.capture_dir.map(|out_dir| DemoCaptureState {
             out_dir,
             step: 0,
             frames_in_step: 0,
             pending_writes: Arc::new(AtomicUsize::new(0)),
             in_flight: false,
         });
+
+        let pending_project_load = if startup.skin_dir.is_some() || startup.vehicle_path.is_some() {
+            let label = startup
+                .vehicle_path
+                .as_ref()
+                .or(startup.skin_dir.as_ref())
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or("project")
+                .to_string();
+            status_line = format!("Loading `{label}` in background...");
+            let (tx, rx) = mpsc::channel();
+            let ctx_clone = cc.egui_ctx.clone();
+            let skin_dir = startup.skin_dir;
+            let vehicle_path = startup.vehicle_path;
+            std::thread::spawn(move || {
+                let res = (|| -> anyhow::Result<SkinProject> {
+                    let mut proj = if let Some(dir) = skin_dir {
+                        SkinProject::open_skin_folder(&dir)?
+                    } else {
+                        SkinProject::empty_preview()
+                    };
+                    if let Some(vp) = vehicle_path {
+                        let is_wtveh = vp
+                            .extension()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("wtveh"));
+                        if is_wtveh {
+                            proj.attach_vehicle_pack(&vp)?;
+                        } else {
+                            proj.attach_external_mesh(&vp)?;
+                        }
+                    }
+                    Ok(proj)
+                })()
+                .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(res);
+                ctx_clone.request_repaint();
+            });
+            Some((label, rx))
+        } else {
+            None
+        };
 
         Self {
             project,
@@ -186,13 +244,20 @@ impl WtSkinCraftApp {
             decal_project_3d: true,
             decal_mirror_x: false,
             decal_span_all_parts: true,
+            text_input: "ZERO ULTRA".to_string(),
+            text_font: "impact".to_string(),
+            text_size_px: 180.0,
+            text_outline_px: 14.0,
+            text_outline_color: [16, 20, 26],
+            text_spacing_px: 4.0,
+            text_italic_deg: 0.0,
             last_export_dir: None,
             uv_preview_cache: None,
             new_variant_id: String::new(),
             new_variant_old_prefix: String::new(),
             new_variant_new_prefix: String::new(),
             status_line,
-            pending_project_load: None,
+            pending_project_load,
             demo_capture,
         }
     }
@@ -263,15 +328,18 @@ impl WtSkinCraftApp {
                 // Re-attach current 3D `.wtveh` or `.glb`/`.obj` model if user already loaded one
                 let prev_pack = self.project.vehicle_pack.clone();
                 let prev_label = self.project.mesh_label.clone();
-                if prev_label.is_some() {
-                    let mesh = self.project.mesh.clone();
-                    proj.bvh = texturecraft_geom::Bvh::new(&mesh);
-                    let mat_count = mesh.materials.len().max(1);
-                    proj.material_to_slot = vec![Some(proj.active_slot); mat_count];
-                    proj.mesh = mesh;
-                    proj.vehicle_pack = prev_pack;
-                    proj.mesh_label = prev_label;
-                    proj.mesh_revision = proj.mesh_revision.wrapping_add(1);
+                if proj.mesh_label.is_none() && prev_label.is_some() {
+                    if let Some(pack) = prev_pack {
+                        let _ = proj.attach_loaded_vehicle_pack(pack);
+                    } else {
+                        let mesh = self.project.mesh.clone();
+                        proj.bvh = texturecraft_geom::Bvh::new(&mesh);
+                        let mat_count = mesh.materials.len().max(1);
+                        proj.material_to_slot = vec![Some(proj.active_slot); mat_count];
+                        proj.mesh = mesh;
+                        proj.mesh_label = prev_label;
+                        proj.mesh_revision = proj.mesh_revision.wrapping_add(1);
+                    }
                 }
                 self.status_line = format!(
                     "Opened `{}` ({:?}, {} slots, {} `.blk` variant(s))",
@@ -293,6 +361,9 @@ impl WtSkinCraftApp {
     }
 
     fn attach_wtveh(&mut self, path: &Path) {
+        if self.project.source_dir.is_none() && self.project.title == "demo_armored_camo_4k" {
+            self.project.variants.clear();
+        }
         match self.project.attach_vehicle_pack(path) {
             Ok(()) => {
                 self.viewport_sync.invalidate_all();
@@ -553,6 +624,8 @@ impl WtSkinCraftApp {
                     self.active_tool = ActiveTool::Shape;
                 } else if i.key_pressed(egui::Key::D) {
                     self.active_tool = ActiveTool::DecalStamp;
+                } else if i.key_pressed(egui::Key::T) {
+                    self.active_tool = ActiveTool::Text;
                 } else if i.key_pressed(egui::Key::X) {
                     std::mem::swap(&mut self.brush.color, &mut self.secondary_color);
                     self.status_line = "Swapped Primary & Secondary colors".into();
@@ -827,18 +900,19 @@ impl WtSkinCraftApp {
             .stroke(egui::Stroke::new(1.0, theme::colors::CARD_BORDER))
             .inner_margin(egui::Margin::symmetric(10, 10));
 
-        egui::Panel::left("wt_left_panel")
+        egui::Panel::left("wt_left_panel_v2")
             .default_size(272.0)
             .min_size(235.0)
+            .max_size(360.0)
             .frame(side_frame)
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        // 1. Paint.NET-Style Tools Card (4x2 quick tool palette)
+                        // 1. Paint.NET-Style Tools Card (3x3 quick tool palette)
                         theme::section_card(ui, "Tools", |ui| {
-                            let btn_w = ((ui.available_width() - 15.0) / 4.0).max(46.0);
-                            const TOOLS: [(ActiveTool, &str, &str); 8] = [
+                            let btn_w = ((ui.available_width() - 10.0) / 3.0).max(56.0);
+                            const TOOLS: [(ActiveTool, &str, &str); 9] = [
                                 (ActiveTool::Orbit, "Orbit", "Orbit / Hand Pan (V / H / Space)"),
                                 (ActiveTool::Brush, "Brush", "Paintbrush (B)  ·  [ / ] size"),
                                 (ActiveTool::Eraser, "Erase", "Eraser (E)  ·  [ / ] size"),
@@ -847,9 +921,10 @@ impl WtSkinCraftApp {
                                 (ActiveTool::Line, "Line", "Straight Line / Stripe (O)"),
                                 (ActiveTool::Shape, "Shape", "Rectangle / Ellipse (S)"),
                                 (ActiveTool::DecalStamp, "Decal", "2D / 3D Image Decal (D)"),
+                                (ActiveTool::Text, "Text", "Sharp Vector Text Stamp (T)"),
                             ];
                             egui::Grid::new("paintnet_tool_grid")
-                                .num_columns(4)
+                                .num_columns(3)
                                 .spacing([5.0, 5.0])
                                 .show(ui, |ui| {
                                     for (i, (tool, label, tip)) in TOOLS.iter().copied().enumerate()
@@ -889,7 +964,7 @@ impl WtSkinCraftApp {
                                             self.active_tool = tool;
                                             self.pending_3d_line_start = None;
                                         }
-                                        if i % 4 == 3 {
+                                        if i % 3 == 2 {
                                             ui.end_row();
                                         }
                                     }
@@ -1170,6 +1245,87 @@ impl WtSkinCraftApp {
                                         );
                                     }
                                 }
+                                ActiveTool::Text => {
+                                    ui.checkbox(
+                                        &mut self.decal_project_3d,
+                                        "3D Frustum Projection (Seam-Free)",
+                                    );
+                                    if self.decal_project_3d {
+                                        ui.checkbox(
+                                            &mut self.decal_mirror_x,
+                                            "Mirror Across X = 0",
+                                        );
+                                        ui.checkbox(
+                                            &mut self.decal_span_all_parts,
+                                            "Span All Parts",
+                                        );
+                                    }
+                                    ui.add_space(4.0);
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.text_input)
+                                            .hint_text("Enter crisp stencil text...")
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                    ui.add_space(4.0);
+                                    egui::Grid::new("text_tool_grid")
+                                        .num_columns(2)
+                                        .spacing([8.0, 4.0])
+                                        .show(ui, |ui| {
+                                            ui.label("Font");
+                                            egui::ComboBox::from_id_salt("text_font_combo")
+                                                .selected_text(&self.text_font)
+                                                .width(ui.available_width())
+                                                .show_ui(ui, |ui| {
+                                                    for preset in available_font_presets() {
+                                                        ui.selectable_value(
+                                                            &mut self.text_font,
+                                                            (*preset).to_string(),
+                                                            *preset,
+                                                        );
+                                                    }
+                                                });
+                                            ui.end_row();
+
+                                            ui.label("Size px");
+                                            ui.add(egui::Slider::new(
+                                                &mut self.text_size_px,
+                                                32.0..=420.0,
+                                            ));
+                                            ui.end_row();
+
+                                            ui.label("Outline");
+                                            ui.add(egui::Slider::new(
+                                                &mut self.text_outline_px,
+                                                0.0..=48.0,
+                                            ));
+                                            ui.end_row();
+
+                                            ui.label("Outline #");
+                                            ui.color_edit_button_srgb(&mut self.text_outline_color);
+                                            ui.end_row();
+
+                                            ui.label("Spacing");
+                                            ui.add(egui::Slider::new(
+                                                &mut self.text_spacing_px,
+                                                -10.0..=60.0,
+                                            ));
+                                            ui.end_row();
+
+                                            ui.label("Italic °");
+                                            ui.add(egui::Slider::new(
+                                                &mut self.text_italic_deg,
+                                                -25.0..=25.0,
+                                            ));
+                                            ui.end_row();
+                                        });
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Uses Primary color for fill. Click 3D model or 2D UV to stamp sharp vector text.",
+                                        )
+                                        .size(10.5)
+                                        .color(theme::colors::TEXT_SECONDARY),
+                                    );
+                                }
                             }
                         });
 
@@ -1289,7 +1445,12 @@ impl WtSkinCraftApp {
                         // 2. Texture Slots Card
                         theme::section_card(ui, "Texture Slots", |ui| {
                             let mut chosen = self.project.active_slot;
+                            let mut stock_accessory_count = 0usize;
                             for (idx, slot) in self.project.slots.iter().enumerate() {
+                                if slot.is_stock_accessory {
+                                    stock_accessory_count += 1;
+                                    continue;
+                                }
                                 let selected = idx == chosen;
                                 let row_fill = if selected {
                                     theme::colors::ACCENT_FILL
@@ -1342,6 +1503,16 @@ impl WtSkinCraftApp {
                                         });
                                     });
                                 ui.add_space(3.0);
+                            }
+
+                            if stock_accessory_count > 0 {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "+ {stock_accessory_count} stock vehicle part(s)"
+                                    ))
+                                    .size(10.5)
+                                    .color(theme::colors::TEXT_MUTED),
+                                );
                             }
 
                             if chosen != self.project.active_slot {
@@ -1486,7 +1657,7 @@ impl WtSkinCraftApp {
 
                             ui.horizontal(|ui| {
                                 if theme::accent_button(ui, "Bake Mesh Maps").clicked() {
-                                    let n = self.project.bake_all_slot_maps(512, 12);
+                                    let n = self.project.bake_all_slot_maps(1024, 12);
                                     self.status_line = format!(
                                         "Baked AO, Curvature, Height & World-Space maps for {n} slot(s)."
                                     );
@@ -1540,7 +1711,7 @@ impl WtSkinCraftApp {
                                                 .get(active)
                                                 .is_some_and(|s| s.baked_maps.is_none())
                                             {
-                                                self.project.bake_all_slot_maps(512, 12);
+                                                self.project.bake_all_slot_maps(1024, 12);
                                             }
                                             self.project.push_undo_for_slot(active);
                                             if let Some(slot) = self.project.slots.get_mut(active) {
@@ -2326,6 +2497,71 @@ impl WtSkinCraftApp {
                                 }
                             }
                         }
+                        ActiveTool::Text if resp_3d.clicked_by(egui::PointerButton::Primary) => {
+                            let label = self.text_input.trim().to_string();
+                            if !label.is_empty() {
+                                let style = TextStyle {
+                                    font: self.text_font.clone(),
+                                    font_size_px: self.text_size_px,
+                                    fill_color: [
+                                        self.brush.color[0],
+                                        self.brush.color[1],
+                                        self.brush.color[2],
+                                        255,
+                                    ],
+                                    outline_color: [
+                                        self.text_outline_color[0],
+                                        self.text_outline_color[1],
+                                        self.text_outline_color[2],
+                                        255,
+                                    ],
+                                    outline_width_px: self.text_outline_px,
+                                    letter_spacing_px: self.text_spacing_px,
+                                    italic_deg: self.text_italic_deg,
+                                    align: TextAlign::Center,
+                                    ..Default::default()
+                                };
+                                match render_text_rgba(&label, &style) {
+                                    Ok(img) => {
+                                        if self.decal_project_3d {
+                                            if let Some(slots) = self.project.project_decal_3d(
+                                                ray,
+                                                &label,
+                                                img,
+                                                self.decal_mirror_x,
+                                                self.decal_span_all_parts,
+                                            ) {
+                                                self.status_line = format!(
+                                                    "Projected vector text `{label}` onto {} part(s)!",
+                                                    slots.len()
+                                                );
+                                            }
+                                        } else if let Some((slot_idx, _, _, uv)) =
+                                            self.project.pick_3d(ray)
+                                        {
+                                            self.project.push_undo_for_slot(slot_idx);
+                                            if let Some(slot) = self.project.slots.get_mut(slot_idx)
+                                            {
+                                                slot.layers.push(SkinLayer::new_decal(
+                                                    format!("Text: {label}"),
+                                                    label.clone(),
+                                                    img,
+                                                    [uv.x.rem_euclid(1.0), uv.y.rem_euclid(1.0)],
+                                                ));
+                                                slot.active_layer = Some(slot.layers.len() - 1);
+                                                slot.recomposite();
+                                                self.project.active_slot = slot_idx;
+                                                self.status_line =
+                                                    format!("Stamped vector text `{label}` in 3D!");
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        self.status_line = format!("Text render failed: {e:#}");
+                                    }
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -2541,6 +2777,58 @@ impl WtSkinCraftApp {
                                                     "Stamped decal `{dname}` on 2D UV ({:.2}, {:.2})",
                                                     uv.x, uv.y
                                                 );
+                                            }
+                                        }
+                                    }
+                                    ActiveTool::Text if pri_click => {
+                                        let label = self.text_input.trim().to_string();
+                                        if !label.is_empty() {
+                                            let style = TextStyle {
+                                                font: self.text_font.clone(),
+                                                font_size_px: self.text_size_px,
+                                                fill_color: [
+                                                    self.brush.color[0],
+                                                    self.brush.color[1],
+                                                    self.brush.color[2],
+                                                    255,
+                                                ],
+                                                outline_color: [
+                                                    self.text_outline_color[0],
+                                                    self.text_outline_color[1],
+                                                    self.text_outline_color[2],
+                                                    255,
+                                                ],
+                                                outline_width_px: self.text_outline_px,
+                                                letter_spacing_px: self.text_spacing_px,
+                                                italic_deg: self.text_italic_deg,
+                                                align: TextAlign::Center,
+                                                ..Default::default()
+                                            };
+                                            match render_text_rgba(&label, &style) {
+                                                Ok(img) => {
+                                                    self.project.push_undo_for_slot(active);
+                                                    if let Some(slot) =
+                                                        self.project.slots.get_mut(active)
+                                                    {
+                                                        slot.layers.push(SkinLayer::new_decal(
+                                                            format!("Text: {label}"),
+                                                            label.clone(),
+                                                            img,
+                                                            [uv.x, uv.y],
+                                                        ));
+                                                        slot.active_layer =
+                                                            Some(slot.layers.len() - 1);
+                                                        slot.recomposite();
+                                                        self.status_line = format!(
+                                                            "Stamped vector text `{label}` on 2D UV ({:.2}, {:.2})",
+                                                            uv.x, uv.y
+                                                        );
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    self.status_line =
+                                                        format!("Text render failed: {e:#}");
+                                                }
                                             }
                                         }
                                     }
@@ -3002,13 +3290,25 @@ fn generate_original_roundel_decal(size: u32) -> RgbaTexture {
 }
 
 fn main() -> eframe::Result<()> {
-    let mut capture_dir: Option<PathBuf> = None;
+    let mut startup = StartupOptions {
+        capture_dir: None,
+        skin_dir: None,
+        vehicle_path: None,
+    };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--capture-demo"
             && let Some(dir) = args.next()
         {
-            capture_dir = Some(PathBuf::from(dir));
+            startup.capture_dir = Some(PathBuf::from(dir));
+        } else if arg == "--skin"
+            && let Some(dir) = args.next()
+        {
+            startup.skin_dir = Some(PathBuf::from(dir));
+        } else if arg == "--vehicle"
+            && let Some(path) = args.next()
+        {
+            startup.vehicle_path = Some(PathBuf::from(path));
         }
     }
 
@@ -3023,6 +3323,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "WT-SkinCraft",
         options,
-        Box::new(move |cc| Ok(Box::new(WtSkinCraftApp::new(cc, capture_dir)))),
+        Box::new(move |cc| Ok(Box::new(WtSkinCraftApp::new(cc, startup)))),
     )
 }

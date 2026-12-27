@@ -218,15 +218,17 @@ fn build_mesh_upload(
 
     let draws = if mesh.submeshes.is_empty() {
         vec![(fallback_slot, 0, mesh.indices.len() as u32)]
+    } else if material_to_slot.is_empty() {
+        mesh.submeshes
+            .iter()
+            .map(|sm| (fallback_slot, sm.start, sm.count))
+            .collect()
     } else {
         mesh.submeshes
             .iter()
-            .map(|sm| {
-                let slot = material_to_slot
-                    .get(sm.material)
-                    .and_then(|&s| s)
-                    .unwrap_or(fallback_slot);
-                (slot, sm.start, sm.count)
+            .filter_map(|sm| {
+                let slot = material_to_slot.get(sm.material).and_then(|&s| s)?;
+                Some((slot, sm.start, sm.count))
             })
             .collect()
     };
@@ -587,6 +589,33 @@ impl ViewportRenderer {
     }
 }
 
+fn generate_mip_level(src: &[u8], src_w: u32, src_h: u32) -> (u32, u32, Vec<u8>) {
+    let dst_w = (src_w / 2).max(1);
+    let dst_h = (src_h / 2).max(1);
+    let mut dst = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    for y in 0..dst_h {
+        let sy0 = (y * 2).min(src_h - 1) as usize;
+        let sy1 = (y * 2 + 1).min(src_h - 1) as usize;
+        for x in 0..dst_w {
+            let sx0 = (x * 2).min(src_w - 1) as usize;
+            let sx1 = (x * 2 + 1).min(src_w - 1) as usize;
+            let i00 = (sy0 * src_w as usize + sx0) * 4;
+            let i10 = (sy0 * src_w as usize + sx1) * 4;
+            let i01 = (sy1 * src_w as usize + sx0) * 4;
+            let i11 = (sy1 * src_w as usize + sx1) * 4;
+            let o = (y as usize * dst_w as usize + x as usize) * 4;
+            for c in 0..4 {
+                let sum = u32::from(src[i00 + c])
+                    + u32::from(src[i10 + c])
+                    + u32::from(src[i01 + c])
+                    + u32::from(src[i11 + c]);
+                dst[o + c] = ((sum + 2) / 4) as u8;
+            }
+        }
+    }
+    (dst_w, dst_h, dst)
+}
+
 fn upload_rgba_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -595,15 +624,19 @@ fn upload_rgba_texture(
     height: u32,
     rgba: &[u8],
 ) -> (wgpu::Texture, wgpu::TextureView) {
+    let base_w = width.max(1);
+    let base_h = height.max(1);
+    let max_dim = base_w.max(base_h);
+    let mip_level_count = max_dim.ilog2() + 1;
     let size = wgpu::Extent3d {
-        width: width.max(1),
-        height: height.max(1),
+        width: base_w,
+        height: base_h,
         depth_or_array_layers: 1,
     };
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size,
-        mip_level_count: 1,
+        mip_level_count,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8Unorm,
@@ -620,11 +653,45 @@ fn upload_rgba_texture(
         rgba,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
-            bytes_per_row: Some(4 * size.width),
-            rows_per_image: Some(size.height),
+            bytes_per_row: Some(4 * base_w),
+            rows_per_image: Some(base_h),
         },
         size,
     );
+
+    if mip_level_count > 1 && rgba.len() >= (base_w as usize) * (base_h as usize) * 4 {
+        let mut cur_w = base_w;
+        let mut cur_h = base_h;
+        let mut cur_data = generate_mip_level(rgba, cur_w, cur_h);
+        for level in 1..mip_level_count {
+            let (mw, mh, ref mdata) = cur_data;
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: level,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                mdata,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4 * mw),
+                    rows_per_image: Some(mh),
+                },
+                wgpu::Extent3d {
+                    width: mw,
+                    height: mh,
+                    depth_or_array_layers: 1,
+                },
+            );
+            cur_w = mw;
+            cur_h = mh;
+            if level + 1 < mip_level_count {
+                cur_data = generate_mip_level(mdata, cur_w, cur_h);
+            }
+        }
+    }
+
     let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
     (tex, view)
 }

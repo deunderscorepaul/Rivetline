@@ -423,14 +423,20 @@ pub fn infer_texture_role(from: &str, to: &str) -> TextureRole {
     if f.contains("normal_detail") || t.contains("normal_detail") {
         return TextureRole::NormalDetail;
     }
-    if f.contains("_camo_") || t.contains("_camo_") {
-        return TextureRole::CamoSwatch;
-    }
     if f.ends_with("_c_dmg") || t.ends_with("_c_dmg") {
         return TextureRole::DamageAlbedo;
     }
     if f.ends_with("_n_dmg") || t.ends_with("_n_dmg") {
         return TextureRole::DamageNormal;
+    }
+    let has_map_suffix = f.ends_with("_c")
+        || t.ends_with("_c")
+        || f.ends_with("_n")
+        || t.ends_with("_n")
+        || f.ends_with("_a")
+        || t.ends_with("_a");
+    if (f.contains("_camo_") || t.contains("_camo_")) && !has_map_suffix {
+        return TextureRole::CamoSwatch;
     }
     if f.ends_with("_n") || t.ends_with("_n") {
         return TextureRole::PackedNormal;
@@ -458,8 +464,16 @@ pub fn infer_vehicle_part(from: &str, role: TextureRole) -> VehiclePart {
         VehiclePart::Gun
     } else if f.contains("_track") {
         VehiclePart::Tracks
-    } else if f.contains("cockpit") {
+    } else if f.contains("glass") {
+        VehiclePart::Auxiliary("glass".into())
+    } else if f.contains("cockpit")
+        || f.contains("interior")
+        || f.contains("inside")
+        || f.contains("gauge")
+    {
         VehiclePart::Cockpit
+    } else if f.contains("addarmor") {
+        VehiclePart::Auxiliary("addarmor".into())
     } else {
         VehiclePart::Airframe
     }
@@ -789,5 +803,75 @@ set_tex {
         assert_eq!(doc.get_text("name"), Some("user"));
         let reparsed = BlkDocument::parse(&doc.to_blk_string()).expect("reparse");
         assert_eq!(doc, reparsed);
+    }
+
+    #[test]
+    fn ja37_camo_c_and_interior_and_glass_and_tank_camo_swatch_classification() {
+        let ja37_camo = TextureMapping::new(
+            MappingKind::ReplaceTex,
+            "saab_ja37_camo_c*".into(),
+            "saab_ja37d_c.dds".into(),
+            None,
+        );
+        assert_eq!(ja37_camo.role, TextureRole::AlbedoColor);
+        assert_eq!(ja37_camo.part, VehiclePart::Airframe);
+
+        let ja37_interior = TextureMapping::new(
+            MappingKind::ReplaceTex,
+            "saab_ja37_interior_c*".into(),
+            "saab_aj37_interior_c.dds".into(),
+            None,
+        );
+        assert_eq!(ja37_interior.role, TextureRole::AlbedoColor);
+        assert_eq!(ja37_interior.part, VehiclePart::Cockpit);
+
+        let gauge_glass = TextureMapping::new(
+            MappingKind::ReplaceTex,
+            "x_gauge_glass_c*".into(),
+            "x_gauge_glass_c.dds".into(),
+            None,
+        );
+        assert_eq!(gauge_glass.role, TextureRole::AlbedoColor);
+        assert_eq!(gauge_glass.part, VehiclePart::Auxiliary("glass".into()));
+
+        let ja37_blk = SkinBlk {
+            path: PathBuf::from("saab_ja37.blk"),
+            variant_id: "saab_ja37".into(),
+            skin_name: Some("user".into()),
+            mappings: vec![
+                ja37_camo,
+                TextureMapping::new(
+                    MappingKind::ReplaceTex,
+                    "saab_ja37_n*".into(),
+                    "saab_ja37d_n.dds".into(),
+                    None,
+                ),
+                ja37_interior,
+                gauge_glass,
+            ],
+            document: BlkDocument::default(),
+        };
+        assert_eq!(ja37_blk.infer_vehicle_kind(), SkinVehicleKind::Aircraft);
+
+        let tank_swatch = TextureMapping::new(
+            MappingKind::ReplaceTex,
+            "ger_camo_dunkelgelb*".into(),
+            "ger_camo_dunkelgelb.tga".into(),
+            None,
+        );
+        assert_eq!(tank_swatch.role, TextureRole::CamoSwatch);
+        assert_eq!(
+            tank_swatch.part,
+            VehiclePart::Auxiliary("camo_swatch".into())
+        );
+
+        let tank_blk = SkinBlk {
+            path: PathBuf::from("germ_pzkpfw_Maus.blk"),
+            variant_id: "germ_pzkpfw_Maus".into(),
+            skin_name: Some("user".into()),
+            mappings: vec![tank_swatch],
+            document: BlkDocument::default(),
+        };
+        assert_eq!(tank_blk.infer_vehicle_kind(), SkinVehicleKind::Tank);
     }
 }

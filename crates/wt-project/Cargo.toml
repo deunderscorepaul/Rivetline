@@ -14,7 +14,9 @@ image = { workspace = true }
 rayon = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+skrifa = { workspace = true }
 texturecraft-geom = { workspace = true }
+tiny-skia = { workspace = true }
 wt-blk = { workspace = true }
 wt-dagor-pbr = { workspace = true }
 wt-dds = { workspace = true }

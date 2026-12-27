@@ -104,13 +104,14 @@ pub fn discover_vehicles(game_dir: &Path, filter: Option<&str>) -> Result<Vec<Di
     let mut found = Vec::new();
 
     for grp_path in grp_files {
-        // Focus on vehicle packs first when scanning huge WT installs: skip obvious scenery/fx packs
-        let fname = grp_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
+        // Focus on vehicle packs when scanning huge WT installs: skip scenery/fx/xray/logic packs.
+        // Real vehicle `.grp` archives live under subdirectories like `content/base/res/aircrafts/se_saab_j37.grp`
+        // and `content/base/res/tanks/germ_pzkpfw_viii_maus.grp`, so inspect the full normalized path.
+        let path_lower = grp_path
+            .to_string_lossy()
+            .replace('\\', "/")
             .to_ascii_lowercase();
-        if !looks_like_vehicle_pack(&fname) {
+        if !looks_like_vehicle_pack(&path_lower) {
             continue;
         }
         let Ok(mapped) = vehicle::map(&grp_path) else {
@@ -119,7 +120,7 @@ pub fn discover_vehicles(game_dir: &Path, filter: Option<&str>) -> Result<Vec<Di
         let Ok(pack) = GrpPack::parse(&mapped) else {
             continue;
         };
-        let pack_kind = infer_kind_from_pack_name(&fname);
+        let pack_kind = infer_kind_from_pack_name(&path_lower);
 
         for res in &pack.resources {
             if res.class_id != class_id::DYN_MODEL {
@@ -162,22 +163,42 @@ fn collect_grp_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn looks_like_vehicle_pack(filename_lower: &str) -> bool {
-    filename_lower.contains("aircraft")
-        || filename_lower.contains("tanks")
-        || filename_lower.contains("gm_")
-        || filename_lower.contains("units")
-        || filename_lower.contains("vehicles")
-        || filename_lower.contains("planes")
-        || filename_lower.contains("helicopters")
+fn looks_like_vehicle_pack(path_lower: &str) -> bool {
+    let fname = path_lower.rsplit('/').next().unwrap_or(path_lower);
+    if path_lower.contains("/pkg_infantry/")
+        || path_lower.contains("/pkg_cockpits/")
+        || fname.contains("_xray")
+        || fname.contains("_logic")
+        || fname.contains("damaged_ri")
+        || fname.contains("vehicles_ri")
+        || fname.contains("oil_tank")
+        || fname.contains("tankers")
+        || fname.contains("gm_lvl_assets")
+    {
+        return false;
+    }
+
+    path_lower.contains("/aircrafts/")
+        || path_lower.contains("/tanks/")
+        || path_lower.contains("/helicopters/")
+        || path_lower.contains("/ships/")
+        || fname.contains("aircraft")
+        || fname.contains("tanks")
+        || fname.contains("gm_")
+        || fname.contains("units")
+        || fname.contains("vehicles")
+        || fname.contains("planes")
+        || fname.contains("helicopters")
 }
 
-fn infer_kind_from_pack_name(filename_lower: &str) -> SkinVehicleKind {
-    if filename_lower.contains("tank") || filename_lower.contains("gm_") {
+fn infer_kind_from_pack_name(path_lower: &str) -> SkinVehicleKind {
+    if path_lower.contains("/tanks/") || path_lower.contains("tank") || path_lower.contains("gm_") {
         SkinVehicleKind::Tank
-    } else if filename_lower.contains("aircraft")
-        || filename_lower.contains("plane")
-        || filename_lower.contains("helicopter")
+    } else if path_lower.contains("/aircrafts/")
+        || path_lower.contains("/helicopters/")
+        || path_lower.contains("aircraft")
+        || path_lower.contains("plane")
+        || path_lower.contains("helicopter")
     {
         SkinVehicleKind::Aircraft
     } else {
@@ -777,5 +798,51 @@ mod tests {
             .expect("convert to texturecraft-geom");
         assert_eq!(tc_mesh.triangle_count(), 1);
         assert_eq!(tc_mesh.tangents.len(), 3);
+    }
+
+    #[test]
+    fn vehicle_pack_path_filtering_and_kind_inference() {
+        let included = [
+            (
+                "content/base/res/aircrafts/se_saab_j37.grp",
+                SkinVehicleKind::Aircraft,
+            ),
+            (
+                "content/base/res/aircrafts/ussr_su_25.grp",
+                SkinVehicleKind::Aircraft,
+            ),
+            (
+                "content/base/res/tanks/germ_pzkpfw_viii_maus.grp",
+                SkinVehicleKind::Tank,
+            ),
+            (
+                "content/base/res/tanks/germ_stug_40_ausf_g.grp",
+                SkinVehicleKind::Tank,
+            ),
+        ];
+        for (path, expected_kind) in included {
+            assert!(
+                looks_like_vehicle_pack(path),
+                "expected `{path}` to be treated as a vehicle pack"
+            );
+            assert_eq!(
+                infer_kind_from_pack_name(path),
+                expected_kind,
+                "unexpected kind for `{path}`"
+            );
+        }
+
+        let excluded = [
+            "content/base/res/aircrafts/aircraft_xray.grp",
+            "content/base/res/aircrafts/aircraft_logic.grp",
+            "content/pkg_infantry/res/pkg_infantry_tanks.grp",
+            "content/base/res/oil_tank.grp",
+        ];
+        for path in excluded {
+            assert!(
+                !looks_like_vehicle_pack(path),
+                "expected `{path}` to be excluded"
+            );
+        }
     }
 }
