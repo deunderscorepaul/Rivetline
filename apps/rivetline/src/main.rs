@@ -5175,6 +5175,19 @@ fn generate_original_roundel_decal(size: u32) -> RgbaTexture {
     }
 }
 
+fn load_app_icon() -> Option<Arc<egui::IconData>> {
+    const ICON_BYTES: &[u8] = include_bytes!("../../../assets/icon/rivetline-256.png");
+    let img = image::load_from_memory_with_format(ICON_BYTES, ImageFormat::Png)
+        .ok()?
+        .to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(Arc::new(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    }))
+}
+
 fn main() -> eframe::Result<()> {
     let mut startup = StartupOptions {
         capture_dir: None,
@@ -5251,11 +5264,16 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Rivetline — War Thunder 3D Skin Designer")
+        .with_inner_size([1440.0, 880.0])
+        .with_min_inner_size([960.0, 600.0]);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Rivetline — War Thunder 3D Skin Designer")
-            .with_inner_size([1440.0, 880.0])
-            .with_min_inner_size([960.0, 600.0]),
+        viewport,
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };

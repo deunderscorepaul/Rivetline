@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="assets/icon/rivetline-256.png" alt="Rivetline icon" width="72" />
+</p>
+
 # Rivetline — War Thunder 3D Custom Skin Editor
 
 > [!NOTE]
