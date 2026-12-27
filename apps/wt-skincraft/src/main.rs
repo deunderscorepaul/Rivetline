@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
+    mpsc,
 };
 
 use eframe::egui;
@@ -115,6 +116,9 @@ struct WtSkinCraftApp {
     new_variant_old_prefix: String,
     new_variant_new_prefix: String,
     status_line: String,
+    /// Non-blocking background loader for 4K DDS skin folders & `.wtskin` archives (prevents
+    /// macOS "Application Not Responding" hangs on large or iCloud-offloaded `dataless` files).
+    pending_project_load: Option<(String, mpsc::Receiver<Result<SkinProject, String>>)>,
     demo_capture: Option<DemoCaptureState>,
 }
 
@@ -127,52 +131,29 @@ impl WtSkinCraftApp {
         // Apply our modern Studio Slate dark design system
         theme::apply_studio_theme(&cc.egui_ctx);
 
-        // Auto-open demo showcase if `--capture-demo`, else sample skin if present
-        let mut status_line =
-            "Ready. Open a WT Live skin folder or attach a `.wtveh` 3D vehicle pack.".to_string();
-        let (project, active_tool) = if capture_dir.is_some() {
-            status_line =
+        // Always start instantly in memory — never block the macOS AppKit launch thread reading
+        // large 4K DDS files (especially if iCloud Drive offloaded `samples/` as `dataless` stubs).
+        let (project, active_tool, status_line) = if capture_dir.is_some() {
+            (
+                build_copyright_safe_demo_project(),
+                ActiveTool::Brush,
                 "Demo Studio Project — Procedural 3-Tone Camo + Squadron Emblem + Factory Panel Rivets"
-                    .to_string();
-            (build_copyright_safe_demo_project(), ActiveTool::Brush)
+                    .to_string(),
+            )
         } else {
-            let jas = Path::new("samples/JAS39A&C_Koharu_BA");
-            let leo = Path::new("samples/Leopard 2A4 HK416 GFL 4K DDS");
-            let proj = if leo.is_dir() {
-                match SkinProject::open_skin_folder(leo) {
-                    Ok(p) => {
-                        status_line = format!("Loaded sample tank skin: {}", p.title);
-                        p
-                    }
-                    Err(e) => {
-                        status_line = format!("Started with preview orb ({e})");
-                        SkinProject::empty_preview()
-                    }
-                }
-            } else if jas.is_dir() {
-                match SkinProject::open_skin_folder(jas) {
-                    Ok(p) => {
-                        status_line = format!("Loaded sample aircraft skin: {}", p.title);
-                        p
-                    }
-                    Err(e) => {
-                        status_line = format!("Started with preview orb ({e})");
-                        SkinProject::empty_preview()
-                    }
-                }
-            } else {
-                SkinProject::empty_preview()
-            };
-            (proj, ActiveTool::Orbit)
+            (
+                build_copyright_safe_demo_project(),
+                ActiveTool::Orbit,
+                "Ready — File → Open WT Live Skin Folder (or Sample) to load custom skins."
+                    .to_string(),
+            )
         };
 
         let mut camera = OrbitCamera::default();
         let (lo, hi) = project.mesh.bounds();
         camera.frame(lo, hi);
-        if capture_dir.is_some() {
-            // Frame the front face where UV (0.5, 0.48) sits on the material ball
-            camera.set_angles(std::f32::consts::PI + 0.45, 0.28);
-        }
+        // Frame the front face where UV (0.5, 0.48) sits on the material ball
+        camera.set_angles(std::f32::consts::PI + 0.45, 0.28);
 
         let demo_capture = capture_dir.map(|out_dir| DemoCaptureState {
             out_dir,
@@ -211,6 +192,7 @@ impl WtSkinCraftApp {
             new_variant_old_prefix: String::new(),
             new_variant_new_prefix: String::new(),
             status_line,
+            pending_project_load: None,
             demo_capture,
         }
     }
@@ -220,14 +202,69 @@ impl WtSkinCraftApp {
         self.camera.frame(lo, hi);
     }
 
-    fn open_skin_dir(&mut self, dir: &Path) {
-        let prev_pack = self.project.vehicle_pack.clone();
-        let prev_label = self.project.mesh_label.clone();
-        let prev_mesh = prev_label.is_some().then(|| self.project.mesh.clone());
-        match SkinProject::open_skin_folder(dir) {
+    fn open_skin_dir(&mut self, dir: &Path, ctx: &egui::Context) {
+        let dir_buf = dir.to_path_buf();
+        let label = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("skin folder")
+            .to_string();
+        let (tx, rx) = mpsc::channel();
+        let ctx_clone = ctx.clone();
+        self.status_line = format!("Loading `{label}` in background...");
+        self.pending_project_load = Some((label, rx));
+        std::thread::spawn(move || {
+            let res = SkinProject::open_skin_folder(&dir_buf).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn open_wtskin(&mut self, path: &Path, ctx: &egui::Context) {
+        let path_buf = path.to_path_buf();
+        let label = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("project.wtskin")
+            .to_string();
+        let (tx, rx) = mpsc::channel();
+        let ctx_clone = ctx.clone();
+        self.status_line = format!("Loading `{label}` in background...");
+        self.pending_project_load = Some((label, rx));
+        std::thread::spawn(move || {
+            let res = SkinProject::load_wtskin(&path_buf).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn poll_background_load(&mut self) {
+        let finished = match &self.pending_project_load {
+            Some((_, rx)) => match rx.try_recv() {
+                Ok(res) => Some(res),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Background loader disconnected".into()))
+                }
+            },
+            None => None,
+        };
+        let Some(result) = finished else {
+            return;
+        };
+        let label = self
+            .pending_project_load
+            .take()
+            .map(|(l, _)| l)
+            .unwrap_or_default();
+
+        match result {
             Ok(mut proj) => {
                 // Re-attach current 3D `.wtveh` or `.glb`/`.obj` model if user already loaded one
-                if let Some(mesh) = prev_mesh {
+                let prev_pack = self.project.vehicle_pack.clone();
+                let prev_label = self.project.mesh_label.clone();
+                if prev_label.is_some() {
+                    let mesh = self.project.mesh.clone();
                     proj.bvh = texturecraft_geom::Bvh::new(&mesh);
                     let mat_count = mesh.materials.len().max(1);
                     proj.material_to_slot = vec![Some(proj.active_slot); mat_count];
@@ -246,10 +283,11 @@ impl WtSkinCraftApp {
                 self.project = proj;
                 self.viewport_sync.invalidate_all();
                 self.uv_preview_cache = None;
+                self.reset_uv_view();
                 self.frame_camera();
             }
             Err(e) => {
-                self.status_line = format!("Error opening skin folder: {e:#}");
+                self.status_line = format!("Failed loading `{label}`: {e}");
             }
         }
     }
@@ -594,12 +632,13 @@ impl WtSkinCraftApp {
                     ui.menu_button("File", |ui| {
                         ui.set_min_width(250.0);
                         if ui.button("Open WT Live Skin Folder...").clicked() {
+                            let ctx = ui.ctx().clone();
                             ui.close();
                             if let Some(dir) = rfd::FileDialog::new()
                                 .set_title("Open War Thunder Skin Folder")
                                 .pick_folder()
                             {
-                                self.open_skin_dir(&dir);
+                                self.open_skin_dir(&dir, &ctx);
                             }
                         }
                         if ui.button("Attach 3D Vehicle Pack (.wtveh)...").clicked() {
@@ -627,14 +666,19 @@ impl WtSkinCraftApp {
                         if Path::new("samples/JAS39A&C_Koharu_BA").is_dir()
                             && ui.button("Sample: JAS39A/C Koharu (Aircraft)").clicked()
                         {
+                            let ctx = ui.ctx().clone();
                             ui.close();
-                            self.open_skin_dir(Path::new("samples/JAS39A&C_Koharu_BA"));
+                            self.open_skin_dir(Path::new("samples/JAS39A&C_Koharu_BA"), &ctx);
                         }
                         if Path::new("samples/Leopard 2A4 HK416 GFL 4K DDS").is_dir()
                             && ui.button("Sample: Leopard 2A6 HK416 (Tank)").clicked()
                         {
+                            let ctx = ui.ctx().clone();
                             ui.close();
-                            self.open_skin_dir(Path::new("samples/Leopard 2A4 HK416 GFL 4K DDS"));
+                            self.open_skin_dir(
+                                Path::new("samples/Leopard 2A4 HK416 GFL 4K DDS"),
+                                &ctx,
+                            );
                         }
                         ui.separator();
                         if ui.button("Save Project (.wtskin)...").clicked() {
@@ -653,21 +697,13 @@ impl WtSkinCraftApp {
                             }
                         }
                         if ui.button("Open Project (.wtskin)...").clicked() {
+                            let ctx = ui.ctx().clone();
                             ui.close();
                             if let Some(path) = rfd::FileDialog::new()
                                 .add_filter("WT SkinCraft Project", &["wtskin"])
                                 .pick_file()
                             {
-                                match SkinProject::load_wtskin(&path) {
-                                    Ok(proj) => {
-                                        self.project = proj;
-                                        self.viewport_sync.invalidate_all();
-                                        self.uv_preview_cache = None;
-                                        self.frame_camera();
-                                        self.status_line = format!("Loaded {}", path.display());
-                                    }
-                                    Err(e) => self.status_line = format!("Load failed: {e:#}"),
-                                }
+                                self.open_wtskin(&path, &ctx);
                             }
                         }
                         ui.separator();
@@ -2665,6 +2701,7 @@ impl WtSkinCraftApp {
 impl eframe::App for WtSkinCraftApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.poll_background_load();
         self.handle_hotkeys(&ctx);
         self.render_top_bar(ui);
         let status_frame = egui::Frame::new()
@@ -2677,8 +2714,12 @@ impl eframe::App for WtSkinCraftApp {
                 ui.horizontal(|ui| {
                     let (dot_rect, _) =
                         ui.allocate_exact_size(egui::vec2(8.0, 14.0), egui::Sense::hover());
-                    ui.painter()
-                        .circle_filled(dot_rect.center(), 3.5, theme::colors::SUCCESS);
+                    let dot_col = if self.pending_project_load.is_some() {
+                        theme::colors::WARNING
+                    } else {
+                        theme::colors::SUCCESS
+                    };
+                    ui.painter().circle_filled(dot_rect.center(), 3.5, dot_col);
                     ui.label(
                         egui::RichText::new(&self.status_line)
                             .size(11.5)
