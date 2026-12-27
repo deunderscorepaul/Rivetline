@@ -17,8 +17,8 @@ This guide walks you through building **Rivetline**, extracting 3D vehicle model
 ## Building from Source
 
 ```bash
-git clone https://github.com/deunderscorepaul/WT-CustomSkinEditor.git
-cd WT-CustomSkinEditor
+git clone https://github.com/deunderscorepaul/Rivetline.git
+cd Rivetline
 
 # Build both the desktop studio and CLI / MCP server
 cargo build --release --workspace

@@ -11,8 +11,8 @@ Like the Craft App Suite (`PhotoCraft`, `TextureCraft`), **Rivetline** includes 
 cargo build --release -p rivetline-cli
 ```
 Binary path:
-- **macOS:** `/path/to/WT-CustomSkinEditor/target/release/rivetline-cli`
-- **Windows:** `C:\path\to\WT-CustomSkinEditor\target\release\rivetline-cli.exe`
+- **macOS:** `/path/to/Rivetline/target/release/rivetline-cli`
+- **Windows:** `C:\path\to\Rivetline\target\release\rivetline-cli.exe`
 
 ### 2. Register in Your MCP Client (Antigravity / Claude Code / Cursor / Gemini CLI)
 Add to your MCP config (or use the repository's [.mcp.json](../.mcp.json)):
@@ -21,7 +21,7 @@ Add to your MCP config (or use the repository's [.mcp.json](../.mcp.json)):
 {
   "mcpServers": {
     "rivetline": {
-      "command": "/absolute/path/to/WT-CustomSkinEditor/target/release/rivetline-cli",
+      "command": "/absolute/path/to/Rivetline/target/release/rivetline-cli",
       "args": ["mcp"]
     }
   }

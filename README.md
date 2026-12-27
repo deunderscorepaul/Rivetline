@@ -5,7 +5,7 @@
 >
 > Rivetline works end-to-end with real extracted War Thunder 3D aircraft and tank models (`.wtveh`), 4K DDS/TGA skins, built-in vector text, and MCP automation. It is still under active development—some edge cases and Phase 6 damage-state workflows (`_c_dmg` / `_n_dmg`) are in progress. Always back up your `UserSkins/` folder before overwriting existing skins.
 
-[![CI](https://github.com/deunderscorepaul/WT-CustomSkinEditor/actions/workflows/ci.yml/badge.svg)](https://github.com/deunderscorepaul/WT-CustomSkinEditor/actions/workflows/ci.yml)
+[![CI](https://github.com/deunderscorepaul/Rivetline/actions/workflows/ci.yml/badge.svg)](https://github.com/deunderscorepaul/Rivetline/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![Rust Edition 2024](https://img.shields.io/badge/rust-edition%202024-orange.svg)](https://www.rust-lang.org/)
 [![Platform: macOS & Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-lightgrey.svg)](#quickstart)
@@ -73,8 +73,8 @@ Built by composing the open-source **Craft App Suite** ([`storytold/texturecraft
 
 ### 1. Clone & Build
 ```bash
-git clone https://github.com/deunderscorepaul/WT-CustomSkinEditor.git
-cd WT-CustomSkinEditor
+git clone https://github.com/deunderscorepaul/Rivetline.git
+cd Rivetline
 cargo build --release --workspace
 ```
 
