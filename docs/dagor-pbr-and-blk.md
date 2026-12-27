@@ -1,6 +1,6 @@
 # Dagor Engine PBR, `.blk` Variants & Vehicle Binding
 
-WT-SkinCraft handles War Thunder's **Dagor Engine** packed texture conventions, multi-variant `.blk` skin descriptors, and automatic `.wtveh` material binding automatically.
+Rivetline handles War Thunder's **Dagor Engine** packed texture conventions, multi-variant `.blk` skin descriptors, and automatic `.wtveh` material binding automatically.
 
 ---
 
@@ -22,7 +22,7 @@ War Thunder packs multiple PBR channels into `_c` (color) and `_n` (normal/surfa
 When `alpha = 0` on a tank `_c.dds`, War Thunder displays **your custom RGB pixels** directly. When `alpha = 255`, the game blends its own tileable camouflage swatch (e.g., `ger_camo_bronzegruen`) over the surface. Decals and vector text automatically set `alpha = 0` by default (`block_tank_camo: true`) so markings stay crisp under any camo setting.
 
 ### Factory Rivet & Panel-Line Preservation
-When repainting or applying decals, WT-SkinCraft preserves the stock `_n` normal map detail using **Reoriented Normal Mapping (RNM)** so factory rivets, weld seams, and panel lines remain visible underneath your finish.
+When repainting or applying decals, Rivetline preserves the stock `_n` normal map detail using **Reoriented Normal Mapping (RNM)** so factory rivets, weld seams, and panel lines remain visible underneath your finish.
 
 ---
 
@@ -51,7 +51,7 @@ replace_tex{
 - Separates auxiliary parts cleanly: `glass` → `Auxiliary("glass")`, `interior`/`inside`/`gauge` → `Cockpit`, `addarmor` → `Auxiliary("addarmor")`.
 - Automatically selects the largest exterior painted slot (e.g., `4096×4096` airframe instead of a `2048×2048` cockpit) as the active slot on open.
 
-### Validator Checks (`wt-skincraft-cli inspect`)
+### Validator Checks (`rivetline-cli inspect`)
 - Missing referenced texture files
 - Power-of-two texture dimensions (`pot=true`)
 - DDS compression format & mipmap count (`BC3_UNorm` / `DXT5`, `BC7_UNorm`, etc.)

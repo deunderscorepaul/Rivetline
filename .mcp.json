@@ -1,8 +1,8 @@
 {
   "mcpServers": {
-    "wt-skincraft": {
+    "rivetline": {
       "command": "cargo",
-      "args": ["run", "--release", "-q", "-p", "wt-skincraft-cli", "--", "mcp"]
+      "args": ["run", "--release", "-q", "-p", "rivetline-cli", "--", "mcp"]
     }
   }
 }

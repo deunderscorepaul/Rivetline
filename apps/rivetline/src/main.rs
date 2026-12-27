@@ -1,4 +1,4 @@
-//! WT-SkinCraft — Cross-platform (macOS Metal & Windows DX12/Vulkan) 3D War Thunder Skin Studio.
+//! Rivetline — Cross-platform (macOS Metal & Windows DX12/Vulkan) 3D War Thunder Skin Studio.
 //!
 //! Wraps `storytold/texturecraft` (`texturecraft-geom`), `storytold/craft-libs` (`craft`),
 //! and `patodois/wt-unpack` (via `wt-model-bridge`) without forking.
@@ -316,7 +316,7 @@ struct DemoCaptureState {
 
 type Brush3dDragState = (egui::Pos2, Option<(usize, Vec2)>, Option<(usize, Vec2)>);
 
-struct WtSkinCraftApp {
+struct RivetlineApp {
     project: SkinProject,
     camera: OrbitCamera,
     viewport_sync: ViewportSyncState,
@@ -395,7 +395,7 @@ struct WtSkinCraftApp {
     single_shot_capture: Option<SingleShotCaptureState>,
 }
 
-impl WtSkinCraftApp {
+impl RivetlineApp {
     fn new(cc: &eframe::CreationContext<'_>, startup: StartupOptions) -> Self {
         if let Some(render_state) = &cc.wgpu_render_state {
             ViewportRenderer::register(render_state);
@@ -1152,7 +1152,7 @@ impl WtSkinCraftApp {
                         .inner_margin(egui::Margin::symmetric(8, 3))
                         .show(ui, |ui| {
                             ui.label(
-                                egui::RichText::new("WT-SkinCraft")
+                                egui::RichText::new("Rivetline")
                                     .size(12.0)
                                     .strong()
                                     .color(theme::colors::ACCENT_TEXT),
@@ -1219,7 +1219,7 @@ impl WtSkinCraftApp {
                         if ui.button("Save Project (.wtskin)...").clicked() {
                             ui.close();
                             if let Some(path) = rfd::FileDialog::new()
-                                .add_filter("WT SkinCraft Project", &["wtskin"])
+                                .add_filter("Rivetline Project", &["wtskin"])
                                 .set_file_name(format!("{}.wtskin", self.project.title))
                                 .save_file()
                             {
@@ -1235,7 +1235,7 @@ impl WtSkinCraftApp {
                             let ctx = ui.ctx().clone();
                             ui.close();
                             if let Some(path) = rfd::FileDialog::new()
-                                .add_filter("WT SkinCraft Project", &["wtskin"])
+                                .add_filter("Rivetline Project", &["wtskin"])
                                 .pick_file()
                             {
                                 self.open_wtskin(&path, &ctx);
@@ -4775,7 +4775,7 @@ impl WtSkinCraftApp {
     }
 }
 
-impl eframe::App for WtSkinCraftApp {
+impl eframe::App for RivetlineApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_background_load();
@@ -4856,7 +4856,7 @@ impl eframe::App for WtSkinCraftApp {
     }
 }
 
-impl WtSkinCraftApp {
+impl RivetlineApp {
     fn tick_demo_capture(&mut self, ctx: &egui::Context) {
         if let Some(cap) = self.single_shot_capture.as_mut() {
             if self.pending_project_load.is_some() || self.explorer.is_loading() {
@@ -5253,15 +5253,15 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("WT-SkinCraft — War Thunder 3D Skin Designer")
+            .with_title("Rivetline — War Thunder 3D Skin Designer")
             .with_inner_size([1440.0, 880.0])
             .with_min_inner_size([960.0, 600.0]),
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
     eframe::run_native(
-        "WT-SkinCraft",
+        "Rivetline",
         options,
-        Box::new(move |cc| Ok(Box::new(WtSkinCraftApp::new(cc, startup)))),
+        Box::new(move |cc| Ok(Box::new(RivetlineApp::new(cc, startup)))),
     )
 }

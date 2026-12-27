@@ -1,6 +1,6 @@
 # Getting Started
 
-This guide walks you through building **WT-SkinCraft**, extracting 3D vehicle models from War Thunder, opening skins, and exporting War Thunder–ready textures.
+This guide walks you through building **Rivetline**, extracting 3D vehicle models from War Thunder, opening skins, and exporting War Thunder–ready textures.
 
 ---
 
@@ -25,8 +25,8 @@ cargo build --release --workspace
 ```
 
 Compiled binaries:
-- **GUI Studio:** `target/release/wt-skincraft` (`.exe` on Windows)
-- **CLI & MCP Server:** `target/release/wt-skincraft-cli` (`.exe` on Windows)
+- **GUI Studio:** `target/release/rivetline` (`.exe` on Windows)
+- **CLI & MCP Server:** `target/release/rivetline-cli` (`.exe` on Windows)
 
 ---
 
@@ -34,12 +34,12 @@ Compiled binaries:
 
 Launch directly into the starter preview:
 ```bash
-cargo run --release -p wt-skincraft
+cargo run --release -p rivetline
 ```
 
 Or open straight into a custom skin folder and `.wtveh` 3D model using CLI flags (loads in the background so the window appears immediately):
 ```bash
-./target/release/wt-skincraft \
+./target/release/rivetline \
   --skin /path/to/UserSkins/MySkin \
   --vehicle /path/to/vehicle.wtveh
 ```
@@ -47,9 +47,9 @@ Or open straight into a custom skin folder and `.wtveh` 3D model using CLI flags
 > **Tip:** Both `--skin` and `--vehicle` are optional. You can open a skin folder without a 3D model, or attach a `.wtveh` pack alone to paint directly onto the stock vehicle textures.
 
 ### Screenshot Capture Flags (Optional)
-For automated previews and documentation, `wt-skincraft` also supports capturing a single PNG frame after background loading finishes:
+For automated previews and documentation, `rivetline` also supports capturing a single PNG frame after background loading finishes:
 ```bash
-./target/release/wt-skincraft \
+./target/release/rivetline \
   --skin /path/to/skin \
   --vehicle /path/to/vehicle.wtveh \
   --capture-screenshot ./shot.png \
@@ -67,26 +67,26 @@ War Thunder ships vehicle geometry and stock textures across `vromfs.bin`, `.grp
 
 ```powershell
 # List matching vehicles in your War Thunder installation
-.\target\release\wt-skincraft-cli.exe list-vehicles --filter ja37
+.\target\release\rivetline-cli.exe list-vehicles --filter ja37
 
 # Pass --wt-dir if War Thunder is installed on a custom drive/path
-.\target\release\wt-skincraft-cli.exe list-vehicles --wt-dir "G:\Steam\steamapps\common\War Thunder" --filter maus
+.\target\release\rivetline-cli.exe list-vehicles --wt-dir "G:\Steam\steamapps\common\War Thunder" --filter maus
 
 # Extract an aircraft and a tank into portable .wtveh packs
-.\target\release\wt-skincraft-cli.exe pack-vehicle saab_ja37di -o saab_ja37di.wtveh --wt-dir "G:\Steam\steamapps\common\War Thunder"
-.\target\release\wt-skincraft-cli.exe pack-vehicle pzkpfw_VIII_maus -o pzkpfw_VIII_maus.wtveh --wt-dir "G:\Steam\steamapps\common\War Thunder"
+.\target\release\rivetline-cli.exe pack-vehicle saab_ja37di -o saab_ja37di.wtveh --wt-dir "G:\Steam\steamapps\common\War Thunder"
+.\target\release\rivetline-cli.exe pack-vehicle pzkpfw_VIII_maus -o pzkpfw_VIII_maus.wtveh --wt-dir "G:\Steam\steamapps\common\War Thunder"
 ```
 
 ### Validating a `.wtveh` Pack
 ```bash
-./target/release/wt-skincraft-cli inspect-vehicle saab_ja37di.wtveh --bind-skin /path/to/UserSkins/MySkin
+./target/release/rivetline-cli inspect-vehicle saab_ja37di.wtveh --bind-skin /path/to/UserSkins/MySkin
 ```
 This verifies vertex/triangle counts, bounds, MikkTSpace tangents, embedded stock textures, and which material indices bind to your custom `.blk` slots.
 
 ### Cross-Machine Workflow (Windows → macOS)
 1. Extract `.wtveh` packs once on a Windows PC with War Thunder installed.
 2. Copy the `.wtveh` files (and any `UserSkins/` folders) to your Mac.
-3. Open them in **WT-SkinCraft** on macOS Metal — no War Thunder installation required.
+3. Open them in **Rivetline** on macOS Metal — no War Thunder installation required.
 
 ---
 
@@ -94,7 +94,7 @@ This verifies vertex/triangle counts, bounds, MikkTSpace tangents, embedded stoc
 
 You can also attach 3D meshes exported from the War Thunder CDK AssetViewer, Blender, or `wt-asset-explorer` via **File → Import 3D Mesh (.glb/.gltf/.obj)...** (or inspect via CLI):
 ```bash
-./target/release/wt-skincraft-cli inspect-mesh /path/to/vehicle.glb
+./target/release/rivetline-cli inspect-mesh /path/to/vehicle.glb
 ```
 
 ---
@@ -117,15 +117,15 @@ Use **File → Save Project (.wtskin)** to preserve your full non-destructive la
 
 ```bash
 # Inspect and validate a skin folder (.blk variants, DDS formats, channel stats)
-./target/release/wt-skincraft-cli inspect /path/to/UserSkins/MySkin --stats
+./target/release/rivetline-cli inspect /path/to/UserSkins/MySkin --stats
 
 # Unpack Dagor _c / _n DDS textures into standard PBR PNGs
-./target/release/wt-skincraft-cli unpack /path/to/UserSkins/MySkin -o ./unpacked_pbr
+./target/release/rivetline-cli unpack /path/to/UserSkins/MySkin -o ./unpacked_pbr
 
 # Repack edited PBR PNGs into War Thunder DXT5 (BC3) DDS with mipmaps
-./target/release/wt-skincraft-cli pack-normal \
+./target/release/rivetline-cli pack-normal \
   --roughness rough.png --metallic metal.png --normal-gl normal.png -o custom_n.dds
 
 # List all 25 MCP automation tools
-./target/release/wt-skincraft-cli tools
+./target/release/rivetline-cli tools
 ```

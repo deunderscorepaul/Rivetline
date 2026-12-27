@@ -2425,7 +2425,7 @@ impl SkinProject {
         })
     }
 
-    /// Attach a portable `.wtveh` 3D vehicle pack (extracted via `wt-skincraft-cli pack-vehicle`),
+    /// Attach a portable `.wtveh` 3D vehicle pack (extracted via `rivetline-cli pack-vehicle`),
     /// replacing the preview orb with the real multi-part War Thunder tank or aircraft mesh
     /// and auto-binding `.blk` slots to the vehicle's materials!
     pub fn attach_vehicle_pack(&mut self, wtveh_path: &Path) -> Result<()> {
@@ -3977,7 +3977,7 @@ impl SkinProject {
     /// Export all modified textures + multi-variant `.blk` files into a ready-to-upload WT Live `.zip` bundle.
     pub fn export_wt_live_zip(&self, out_zip: &Path, options: ExportOptions) -> Result<usize> {
         let tmp_dir =
-            std::env::temp_dir().join(format!("wt_skincraft_publish_{}", std::process::id()));
+            std::env::temp_dir().join(format!("rivetline_publish_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp_dir);
         let files = self.export_to_userskins(&tmp_dir, options)?;
 

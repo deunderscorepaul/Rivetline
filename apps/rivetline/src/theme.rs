@@ -1,4 +1,4 @@
-//! Modern dark studio design system & lightweight reusable UI helpers for WT-SkinCraft.
+//! Modern dark studio design system & lightweight reusable UI helpers for Rivetline.
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 
@@ -28,7 +28,7 @@ pub mod colors {
     pub const TEAL: Color32 = Color32::from_rgb(20, 184, 166);
 }
 
-/// Apply the WT-SkinCraft Studio Slate dark theme to an `egui::Context`.
+/// Apply the Rivetline Studio Slate dark theme to an `egui::Context`.
 pub fn apply_studio_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.dark_mode = true;

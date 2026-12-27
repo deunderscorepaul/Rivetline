@@ -1,6 +1,6 @@
 # Architecture
 
-WT-SkinCraft is organized as a strict layered Rust workspace (Edition 2024) with `#![forbid(unsafe_code)]` enforced workspace-wide.
+Rivetline is organized as a strict layered Rust workspace (Edition 2024) with `#![forbid(unsafe_code)]` enforced workspace-wide.
 
 ---
 
@@ -20,15 +20,15 @@ L2  wt-project        SkinProject, TextureSlot, non-destructive layers, Arc<Rgba
 L3  wt-viewport       wgpu 30 Dagor PBR + Live Tank Camo Compositor + full CPU mipmap pyramids
     wt-automation     Headless JSON-RPC 2.0 MCP server (25 tools) + batch script runner
 
-L4  apps/wt-skincraft       eframe / egui / craft-libs native desktop studio (Metal / DX12 / Vulkan)
-    apps/wt-skincraft-cli   CLI utilities (list-vehicles, pack-vehicle, inspect, unpack, mcp, run-script)
+L4  apps/rivetline       eframe / egui / craft-libs native desktop studio (Metal / DX12 / Vulkan)
+    apps/rivetline-cli   CLI utilities (list-vehicles, pack-vehicle, inspect, unpack, mcp, run-script)
 ```
 
 ---
 
 ## Upstream Non-Fork Policy
 
-WT-SkinCraft composes open-source Rust libraries at **pinned Git revisions** in root `Cargo.toml` without maintaining forks:
+Rivetline composes open-source Rust libraries at **pinned Git revisions** in root `Cargo.toml` without maintaining forks:
 - [`storytold/texturecraft`](https://github.com/storytold/texturecraft) — `texturecraft-geom` (meshes, BVH raycasting, `OrbitCamera`, MikkTSpace tangents)
 - [`storytold/craft-libs`](https://github.com/storytold/craft-libs) — `craft` UI design primitives
 - [`patodois/wt-unpack`](https://github.com/patodois/wt-unpack) — Clean-room Dagor Engine `vromfs`, `.grp`, `.dxp`, and vehicle assembly reader

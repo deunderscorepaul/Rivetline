@@ -1,9 +1,9 @@
-# WT-SkinCraft — War Thunder 3D Custom Skin Editor
+# Rivetline — War Thunder 3D Custom Skin Editor
 
 > [!NOTE]
 > **Early Access / Active Development (AI-Assisted Project)**
 >
-> WT-SkinCraft works end-to-end with real extracted War Thunder 3D aircraft and tank models (`.wtveh`), 4K DDS/TGA skins, built-in vector text, and MCP automation. It is still under active development—some edge cases and Phase 6 damage-state workflows (`_c_dmg` / `_n_dmg`) are in progress. Always back up your `UserSkins/` folder before overwriting existing skins.
+> Rivetline works end-to-end with real extracted War Thunder 3D aircraft and tank models (`.wtveh`), 4K DDS/TGA skins, built-in vector text, and MCP automation. It is still under active development—some edge cases and Phase 6 damage-state workflows (`_c_dmg` / `_n_dmg`) are in progress. Always back up your `UserSkins/` folder before overwriting existing skins.
 
 [![CI](https://github.com/deunderscorepaul/WT-CustomSkinEditor/actions/workflows/ci.yml/badge.svg)](https://github.com/deunderscorepaul/WT-CustomSkinEditor/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
@@ -14,7 +14,7 @@ A native, cross-platform (**macOS Metal** & **Windows DX12/Vulkan**) 3D custom s
 
 Built by composing the open-source **Craft App Suite** ([`storytold/texturecraft`](https://github.com/storytold/texturecraft) & [`storytold/craft-libs`](https://github.com/storytold/craft-libs)) and the pure-Rust Dagor Engine unpacker ([`patodois/wt-unpack`](https://github.com/patodois/wt-unpack)) **without forking**, paired with a custom `wgpu` Dagor PBR + Tank Camo Compositor viewport.
 
-![WT-SkinCraft Studio — Saab JA 37DI Viggen 3D PBR Viewport & Synchronized 4K 2D UV Canvas](docs/screenshots/aircraft-ja37di-monster-white.png)
+![Rivetline Studio — Saab JA 37DI Viggen 3D PBR Viewport & Synchronized 4K 2D UV Canvas](docs/screenshots/aircraft-ja37di-monster-white.png)
 
 ---
 
@@ -22,7 +22,7 @@ Built by composing the open-source **Craft App Suite** ([`storytold/texturecraft
 
 | Vector Text Tool (`T`) & 3D Frustum Projection | Multi-Part Tank Support (`PzKpfw VIII Maus` + Live Camo Compositor) |
 | :---: | :---: |
-| ![Saab JA 37DI with Vector Text Tool](docs/screenshots/aircraft-ja37di-text-tool.png) | ![PzKpfw VIII Maus in WT-SkinCraft](docs/screenshots/tank-maus-pbr.png) |
+| ![Saab JA 37DI with Vector Text Tool](docs/screenshots/aircraft-ja37di-text-tool.png) | ![PzKpfw VIII Maus in Rivetline](docs/screenshots/tank-maus-pbr.png) |
 
 | PBR Roughness Channel Inspector (Hotkey `4`) |
 | :---: |
@@ -35,7 +35,7 @@ Built by composing the open-source **Craft App Suite** ([`storytold/texturecraft
 - **[Getting Started](docs/getting-started.md)** — Building from source, extracting `.wtveh` 3D packs, CLI flags, importing `.glb`/`.gltf`/`.obj`, saving `.wtskin`, and exporting to `UserSkins/`.
 - **[Tools & Authoring Workflow](docs/tools-and-workflow.md)** — Complete guide to all 9 tools, the built-in Vector Text Tool, native-4K 3D decal projection, procedural camo, smart weathering, layer blend modes, and shortcuts.
 - **[Dagor PBR, `.blk` Variants & Vehicle Binding](docs/dagor-pbr-and-blk.md)** — Verified `_c`/`_n` channel polarities, RNM rivet preservation, `.blk` syntax & validator rules, and `.wtveh` auto-binding.
-- **[MCP Server (AI Agent Automation)](docs/mcp.md)** — Setting up `wt-skincraft-cli mcp` with Antigravity, Claude Code, Cursor, or Gemini CLI, full list of 25 tools, and batch `run-script` recipes.
+- **[MCP Server (AI Agent Automation)](docs/mcp.md)** — Setting up `rivetline-cli mcp` with Antigravity, Claude Code, Cursor, or Gemini CLI, full list of 25 tools, and batch `run-script` recipes.
 - **[Architecture](docs/architecture.md)** — Workspace crate DAG, non-fork upstream policy, `BakedMeshMaps` bilinear projection design, `Arc<RgbaTexture>` undo model, and viewport mipmap pipeline.
 
 ---
@@ -59,7 +59,7 @@ Built by composing the open-source **Craft App Suite** ([`storytold/texturecraft
   - `Orbit`, `Brush`, `Erase`, `Fill`, `Pick`, `Line`, `Shape`, `Decal`, and `Text` with Primary/Secondary colors, `X = 0` mirror symmetry, layer blend modes, and **RNM factory rivet preservation**.
   - Parallel **Mesh Map Baker** (AO, Curvature, World Height, Up-Normal) powering *Bare-Metal Edge Chipping*, *Crevice Grime (AO)*, *Lower-Hull Mud & Dust*, *Top Dust / Frost*, and **Tri-Planar 3D Camouflage**.
 - **AI Agent Ready (25 MCP Tools):**
-  - Ships a headless JSON-RPC 2.0 MCP server (`wt-skincraft-cli mcp`) with **25 tools** including `mesh_raycast`, `text_project_3d`, `text_stamp_uv`, `decal_project_3d`, `weathering_add_smart`, `slot_render_preview_png`, and `export_userskins`. See [docs/mcp.md](docs/mcp.md) and [.mcp.json](.mcp.json).
+  - Ships a headless JSON-RPC 2.0 MCP server (`rivetline-cli mcp`) with **25 tools** including `mesh_raycast`, `text_project_3d`, `text_stamp_uv`, `decal_project_3d`, `weathering_add_smart`, `slot_render_preview_png`, and `export_userskins`. See [docs/mcp.md](docs/mcp.md) and [.mcp.json](.mcp.json).
 - **Cross-Machine Mac + Windows Workflow (`.wtveh`, `.glb`, `.gltf`, `.obj`):**
   - Extract any vehicle from a Windows War Thunder install into a portable `.wtveh` archive via CLI, then design skins in full 3D on macOS (or any PC without War Thunder installed).
   - Launch straight into a project via `--skin <dir> --vehicle <path>` (loaded asynchronously in the background).
@@ -81,23 +81,23 @@ cargo build --release --workspace
 ### 2. Run the Desktop Studio
 ```bash
 # Starter studio preview
-./target/release/wt-skincraft
+./target/release/rivetline
 
 # Or open directly into a skin folder and extracted .wtveh 3D model
-./target/release/wt-skincraft --skin /path/to/UserSkins/MySkin --vehicle /path/to/vehicle.wtveh
+./target/release/rivetline --skin /path/to/UserSkins/MySkin --vehicle /path/to/vehicle.wtveh
 ```
 
 ### 3. Extract 3D Vehicle Models (Windows)
 ```powershell
 # Search available vehicles in your War Thunder install
-.\target\release\wt-skincraft-cli.exe list-vehicles --filter ja37
+.\target\release\rivetline-cli.exe list-vehicles --filter ja37
 
 # Pack an aircraft or tank into a portable .wtveh archive (pass --wt-dir if needed)
-.\target\release\wt-skincraft-cli.exe pack-vehicle saab_ja37di -o saab_ja37di.wtveh
-.\target\release\wt-skincraft-cli.exe pack-vehicle pzkpfw_VIII_maus -o pzkpfw_VIII_maus.wtveh
+.\target\release\rivetline-cli.exe pack-vehicle saab_ja37di -o saab_ja37di.wtveh
+.\target\release\rivetline-cli.exe pack-vehicle pzkpfw_VIII_maus -o pzkpfw_VIII_maus.wtveh
 
 # Inspect and test auto-binding against a skin folder
-.\target\release\wt-skincraft-cli.exe inspect-vehicle saab_ja37di.wtveh --bind-skin /path/to/MySkin
+.\target\release\rivetline-cli.exe inspect-vehicle saab_ja37di.wtveh --bind-skin /path/to/MySkin
 ```
 
 ---
@@ -129,14 +129,14 @@ cargo build --release --workspace
 - [x] **Phase 2:** Native `wgpu` 30 Dagor PBR + Live Tank Camo Compositor viewport (with full mipmap pyramid), `eframe`/`craft-libs` studio UI, 3D/2D split view, PBR brushes with `X=0` symmetry, decals, procedural camo, `.wtskin` project files, `.glb`/`.gltf`/`.obj` 3D model import, and `UserSkins` export.
 - [x] **Phase 3:** Stroke-grouped Undo/Redo (`Arc<RgbaTexture>`), seam-aware native-4K 3D frustum decal projection with UV-gutter dilation & 2×2 supersampling, linked cross-part decals, and seamless tri-planar 3D camouflage.
 - [x] **Phase 4:** Parallel AO, Curvature, World Height & Up-Normal mesh map baker powering automatic bare-metal edge chipping, crevice grime, lower-hull mud & dust, and top dust/frost weathering.
-- [x] **Phase 5:** Built-in Vector Text Tool (`skrifa` + `tiny-skia`), 25-tool MCP server (`wt-skincraft-cli mcp`), verified `.wtveh` auto-binding on real aircraft & tank packs, one-click `UserSkins` quick re-export (`Cmd/Ctrl+E`), and WT Live `.zip` bundles.
+- [x] **Phase 5:** Built-in Vector Text Tool (`skrifa` + `tiny-skia`), 25-tool MCP server (`rivetline-cli mcp`), verified `.wtveh` auto-binding on real aircraft & tank packs, one-click `UserSkins` quick re-export (`Cmd/Ctrl+E`), and WT Live `.zip` bundles.
 - [ ] **Phase 6 (v2):** Damage state (`_c_dmg` / `_n_dmg`) auto-generation, intact/damaged viewport toggle, and external editor live file-watch round-trip.
 
 ---
 
 ## Credits & Upstream Projects
 
-WT-SkinCraft stands on the shoulders of awesome open-source Rust projects:
+Rivetline stands on the shoulders of awesome open-source Rust projects:
 - **[`storytold/texturecraft`](https://github.com/storytold/texturecraft)** & **[`storytold/craft-libs`](https://github.com/storytold/craft-libs)** (MIT / Apache-2.0) — Craft App Suite geometry (`texturecraft-geom`) and UI libraries (`craft`).
 - **[`patodois/wt-unpack`](https://github.com/patodois/wt-unpack)** (MIT / Apache-2.0) — Clean-room Rust reader for Dagor Engine `vromfs`, `.grp`, `.dxp`, and vehicle assembly.
 

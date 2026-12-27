@@ -1,6 +1,6 @@
 # Tools & Authoring Workflow
 
-WT-SkinCraft combines a synchronized `wgpu` 3D PBR viewport with a 2D UV canvas, a non-destructive layer stack, procedural generators, and a built-in vector text engine.
+Rivetline combines a synchronized `wgpu` 3D PBR viewport with a 2D UV canvas, a non-destructive layer stack, procedural generators, and a built-in vector text engine.
 
 ---
 
@@ -22,7 +22,7 @@ WT-SkinCraft combines a synchronized `wgpu` 3D PBR viewport with a 2D UV canvas,
 
 ## Built-In Vector Text Tool (`T`)
 
-Instead of baking blurry bitmap text into decals, WT-SkinCraft rasterizes crisp TrueType/OpenType glyph outlines directly via `skrifa` + `tiny-skia`:
+Instead of baking blurry bitmap text into decals, Rivetline rasterizes crisp TrueType/OpenType glyph outlines directly via `skrifa` + `tiny-skia`:
 
 - **Font presets:** `impact`, `bahnschrift` (variable weight automatically set to bold `wght=700`), `arial_bold`, `agency_bold`, `segoe_bold`, `consolas_bold` — or pass a path to any `.ttf`/`.otf` file via MCP.
 - **Outer outlines painted behind fills:** Rounded joins/caps keep letterforms full-weight while adding sharp high-contrast borders.

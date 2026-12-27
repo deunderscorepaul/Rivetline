@@ -8,8 +8,8 @@ members = [
     "crates/wt-project",
     "crates/wt-viewport",
     "crates/wt-automation",
-    "apps/wt-skincraft-cli",
-    "apps/wt-skincraft",
+    "apps/rivetline-cli",
+    "apps/rivetline",
 ]
 
 [workspace.package]
@@ -18,7 +18,7 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-# Internal WT-SkinCraft crates
+# Internal Rivetline crates
 wt-blk = { path = "crates/wt-blk" }
 wt-dds = { path = "crates/wt-dds" }
 wt-dagor-pbr = { path = "crates/wt-dagor-pbr" }

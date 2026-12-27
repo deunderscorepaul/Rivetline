@@ -1,5 +1,5 @@
 name: Bug Report
-description: Report a bug in WT-SkinCraft GUI, CLI, DDS/BLK parsing, or 3D viewport
+description: Report a bug in Rivetline GUI, CLI, DDS/BLK parsing, or 3D viewport
 title: "[Bug]: "
 labels: ["bug"]
 body:
@@ -22,8 +22,8 @@ body:
     attributes:
       label: Affected Area
       options:
-        - GUI / 3D Viewport (wt-skincraft / wt-viewport)
-        - CLI / .wtveh Vehicle Extraction (wt-skincraft-cli / wt-model-bridge)
+        - GUI / 3D Viewport (rivetline / wt-viewport)
+        - CLI / .wtveh Vehicle Extraction (rivetline-cli / wt-model-bridge)
         - .blk Parser / Multi-Variant Export (wt-blk)
         - DDS / TGA Texture Codec (wt-dds)
         - Dagor PBR Channel Packing (wt-dagor-pbr)

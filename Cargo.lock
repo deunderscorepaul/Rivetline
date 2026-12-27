@@ -5621,6 +5621,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "rivetline"
+version = "0.1.1"
+dependencies = [
+ "anyhow",
+ "craft",
+ "eframe",
+ "egui",
+ "egui-wgpu",
+ "glam 0.30.10",
+ "image",
+ "rfd",
+ "texturecraft-geom",
+ "wt-blk",
+ "wt-dds",
+ "wt-model-bridge",
+ "wt-project",
+ "wt-viewport",
+]
+
+[[package]]
+name = "rivetline-cli"
+version = "0.1.1"
+dependencies = [
+ "anyhow",
+ "clap",
+ "serde_json",
+ "wt-automation",
+ "wt-blk",
+ "wt-dagor-pbr",
+ "wt-dds",
+ "wt-model-bridge",
+]
+
+[[package]]
 name = "ron"
 version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7714,40 +7748,6 @@ dependencies = [
  "wt-dds",
  "wt-model-bridge",
  "zip",
-]
-
-[[package]]
-name = "wt-skincraft"
-version = "0.1.1"
-dependencies = [
- "anyhow",
- "craft",
- "eframe",
- "egui",
- "egui-wgpu",
- "glam 0.30.10",
- "image",
- "rfd",
- "texturecraft-geom",
- "wt-blk",
- "wt-dds",
- "wt-model-bridge",
- "wt-project",
- "wt-viewport",
-]
-
-[[package]]
-name = "wt-skincraft-cli"
-version = "0.1.1"
-dependencies = [
- "anyhow",
- "clap",
- "serde_json",
- "wt-automation",
- "wt-blk",
- "wt-dagor-pbr",
- "wt-dds",
- "wt-model-bridge",
 ]
 
 [[package]]

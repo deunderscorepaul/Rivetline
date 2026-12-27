@@ -1,4 +1,4 @@
-//! Command-line companion for WT-SkinCraft.
+//! Command-line companion for Rivetline.
 //!
 //! Works on both macOS and Windows:
 //! - `inspect <skin_dir>` — analyze `.blk` variants, `.dds`/`.tga` headers, channel stats, and validation issues.
@@ -23,7 +23,7 @@ use wt_model_bridge::{
 
 #[derive(Parser)]
 #[command(
-    name = "wt-skincraft-cli",
+    name = "rivetline-cli",
     version,
     about = "War Thunder custom skin inspector, Dagor PBR transcoder, and portable .wtveh vehicle packer"
 )]

@@ -1,6 +1,6 @@
-# WT-SkinCraft MCP Server (AI Agent Automation)
+# Rivetline MCP Server (AI Agent Automation)
 
-Like the Craft App Suite (`PhotoCraft`, `TextureCraft`), **WT-SkinCraft** includes a native **Model Context Protocol (MCP)** server (`wt-skincraft-cli mcp`) over JSON-RPC 2.0 stdio so AI agents can inspect, paint, project decals, add procedural camo & weathering, visually verify results via PNG previews, and export War Thunder skins from natural-language prompts.
+Like the Craft App Suite (`PhotoCraft`, `TextureCraft`), **Rivetline** includes a native **Model Context Protocol (MCP)** server (`rivetline-cli mcp`) over JSON-RPC 2.0 stdio so AI agents can inspect, paint, project decals, add procedural camo & weathering, visually verify results via PNG previews, and export War Thunder skins from natural-language prompts.
 
 ---
 
@@ -8,11 +8,11 @@ Like the Craft App Suite (`PhotoCraft`, `TextureCraft`), **WT-SkinCraft** includ
 
 ### 1. Build the release binary (recommended for instant MCP startup)
 ```bash
-cargo build --release -p wt-skincraft-cli
+cargo build --release -p rivetline-cli
 ```
 Binary path:
-- **macOS:** `/path/to/WT-CustomSkinEditor/target/release/wt-skincraft-cli`
-- **Windows:** `C:\path\to\WT-CustomSkinEditor\target\release\wt-skincraft-cli.exe`
+- **macOS:** `/path/to/WT-CustomSkinEditor/target/release/rivetline-cli`
+- **Windows:** `C:\path\to\WT-CustomSkinEditor\target\release\rivetline-cli.exe`
 
 ### 2. Register in Your MCP Client (Antigravity / Claude Code / Cursor / Gemini CLI)
 Add to your MCP config (or use the repository's [.mcp.json](../.mcp.json)):
@@ -20,8 +20,8 @@ Add to your MCP config (or use the repository's [.mcp.json](../.mcp.json)):
 ```json
 {
   "mcpServers": {
-    "wt-skincraft": {
-      "command": "/absolute/path/to/WT-CustomSkinEditor/target/release/wt-skincraft-cli",
+    "rivetline": {
+      "command": "/absolute/path/to/WT-CustomSkinEditor/target/release/rivetline-cli",
       "args": ["mcp"]
     }
   }
@@ -64,7 +64,7 @@ Add to your MCP config (or use the repository's [.mcp.json](../.mcp.json)):
 You can also run repeatable JSON tool recipes without an MCP client:
 
 ```bash
-./target/release/wt-skincraft-cli run-script recipe.json
+./target/release/rivetline-cli run-script recipe.json
 ```
 
 Example `recipe.json`:

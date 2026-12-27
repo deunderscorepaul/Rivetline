@@ -1,5 +1,5 @@
 //! Headless agent automation engine and Model Context Protocol (MCP) JSON-RPC 2.0 stdio server
-//! for WT-SkinCraft.
+//! for Rivetline.
 //!
 //! Enables AI agents (Antigravity, Claude Code, Cursor, Codex, Gemini CLI) and batch JSON scripts
 //! to inspect War Thunder skins, attach `.wtveh`/`.glb`/`.obj` 3D models, paint PBR strokes,
@@ -42,7 +42,7 @@ impl AgentSession {
         }
     }
 
-    /// Return the JSON-Schema catalog of all tools exposed by the WT-SkinCraft MCP server.
+    /// Return the JSON-Schema catalog of all tools exposed by the Rivetline MCP server.
     pub fn tool_definitions() -> Vec<Value> {
         vec![
             tool_def(
@@ -1249,7 +1249,7 @@ impl AgentSession {
                     "protocolVersion": MCP_PROTOCOL_VERSION,
                     "capabilities": { "tools": {} },
                     "serverInfo": {
-                        "name": "wt-skincraft",
+                        "name": "rivetline",
                         "version": env!("CARGO_PKG_VERSION"),
                     }
                 }
@@ -1334,7 +1334,7 @@ pub fn serve_mcp_stdio<R: BufRead, W: Write>(reader: R, mut writer: W) -> Result
     Ok(())
 }
 
-/// One step inside a headless JSON automation recipe (`wt-skincraft-cli run-script`).
+/// One step inside a headless JSON automation recipe (`rivetline-cli run-script`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScriptStep {
     pub tool: String,
@@ -1565,7 +1565,7 @@ mod tests {
             .collect();
 
         assert_eq!(lines.len(), 5);
-        assert_eq!(lines[0]["result"]["serverInfo"]["name"], "wt-skincraft");
+        assert_eq!(lines[0]["result"]["serverInfo"]["name"], "rivetline");
         assert!(lines[1]["result"]["tools"].as_array().unwrap().len() >= 18);
         assert_eq!(lines[3]["result"]["isError"], false);
         assert_eq!(lines[4]["result"]["isError"], false);

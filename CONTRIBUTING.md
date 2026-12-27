@@ -1,6 +1,6 @@
-# Contributing to WT-SkinCraft
+# Contributing to Rivetline
 
-Thank you for your interest in contributing to **WT-SkinCraft**!
+Thank you for your interest in contributing to **Rivetline**!
 
 ## Core Engineering Rules
 
@@ -13,7 +13,7 @@ Thank you for your interest in contributing to **WT-SkinCraft**!
    - L1 Engine/Bridge: `wt-dagor-pbr`, `wt-model-bridge`
    - L2 Project Model: `wt-project`
    - L3 GPU Renderer: `wt-viewport`
-   - L4 Applications: `apps/wt-skincraft`, `apps/wt-skincraft-cli`
+   - L4 Applications: `apps/rivetline`, `apps/rivetline-cli`
    Lower-level crates must never depend on higher-level crates.
 
 ## Local Development Workflow
@@ -29,7 +29,7 @@ cargo clippy --workspace --all-targets
 cargo fmt --all
 
 # Refresh README demo screenshots (100% procedural, copyright-safe)
-cargo run -p wt-skincraft -- --capture-demo docs/screenshots
+cargo run -p rivetline -- --capture-demo docs/screenshots
 ```
 
 ## Pull Request Process

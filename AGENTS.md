@@ -1,18 +1,18 @@
-# AGENTS.md — WT-SkinCraft
+# AGENTS.md — Rivetline
 
-## Using WT-SkinCraft via MCP (Editing War Thunder Skins)
+## Using Rivetline via MCP (Editing War Thunder Skins)
 
-WT-SkinCraft ships a headless **Model Context Protocol (MCP)** JSON-RPC 2.0 server over stdio so AI agents can edit War Thunder tank and aircraft skins directly from user prompts:
+Rivetline ships a headless **Model Context Protocol (MCP)** JSON-RPC 2.0 server over stdio so AI agents can edit War Thunder tank and aircraft skins directly from user prompts:
 
 ```bash
 # Build once for fast MCP startup
-cargo build --release -p wt-skincraft-cli
+cargo build --release -p rivetline-cli
 
 # Start the MCP stdio server (also configured in .mcp.json)
-./target/release/wt-skincraft-cli mcp
+./target/release/rivetline-cli mcp
 
 # List all 25 MCP tools
-./target/release/wt-skincraft-cli tools
+./target/release/rivetline-cli tools
 ```
 
 ### Typical Agent Skin-Editing Loop
@@ -36,7 +36,7 @@ See [docs/mcp.md](docs/mcp.md) for full tool schemas and client setup.
   - L1: `wt-dagor-pbr`, `wt-model-bridge`
   - L2: `wt-project`
   - L3: `wt-viewport` (GPU), `wt-automation` (headless MCP)
-  - L4: `apps/wt-skincraft` (GUI), `apps/wt-skincraft-cli` (CLI + MCP)
+  - L4: `apps/rivetline` (GUI), `apps/rivetline-cli` (CLI + MCP)
 - **Dagor Engine verified channel polarities:**
   - `_n.dds`: `R` = smoothness (`255 - roughness`), `G` = DirectX normal Y (`-Y` vs OpenGL), `B` = metallic (`0` = painted dielectric, `255` = bare metal), `A` = normal X.
   - Tank `_c.dds` Alpha: `0` = block in-game camo (custom paint shows), `255` = let in-game camo bleed through.

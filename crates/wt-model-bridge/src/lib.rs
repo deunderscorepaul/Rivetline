@@ -4,7 +4,7 @@
 //!
 //! Workflow:
 //! - On a machine with War Thunder installed (e.g. Windows): call [`discover_vehicles`] and
-//!   [`pack_vehicle_from_wt`] (or the `wt-skincraft-cli pack-vehicle` command) to extract
+//!   [`pack_vehicle_from_wt`] (or the `rivetline-cli pack-vehicle` command) to extract
 //!   any tank or aircraft into a self-contained `.wtveh` pack.
 //! - On any machine (including macOS without a WT install): call [`VehiclePack::load`] to
 //!   hydrate the full 3D mesh, material slot bindings, and stock factory `_c` / `_n` textures.
