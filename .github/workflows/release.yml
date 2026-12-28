@@ -24,13 +24,24 @@ jobs:
             ext: ".exe"
 
     steps:
+      # Self-hosted runners keep `target/` between runs (incremental builds).
       - uses: actions/checkout@v4
+        with:
+          clean: ${{ runner.environment == 'github-hosted' }}
 
+      # Self-hosted runners use the machine's already-installed Rust as-is.
       - name: Install Rust toolchain
+        if: runner.environment == 'github-hosted'
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo registry & build
+        if: runner.environment == 'github-hosted'
         uses: Swatinem/rust-cache@v2
+
+      - name: Show Rust toolchain
+        run: |
+          rustc -V
+          cargo -V
 
       - name: Build release binaries
         run: cargo build --release -p rivetline -p rivetline-cli
@@ -38,6 +49,7 @@ jobs:
       - name: Package macOS archive
         if: runner.os == 'macOS'
         run: |
+          rm -rf dist rivetline-*.tar.gz
           mkdir -p dist
           cp target/release/rivetline target/release/rivetline-cli README.md LICENSE-MIT LICENSE-APACHE dist/
           tar -czf rivetline-${{ github.ref_name }}-${{ matrix.target }}.tar.gz -C dist .

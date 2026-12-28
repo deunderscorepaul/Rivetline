@@ -24,15 +24,26 @@ jobs:
             runs_on: windows-latest
 
     steps:
+      # Self-hosted runners keep `target/` between runs (incremental builds).
       - uses: actions/checkout@v4
+        with:
+          clean: ${{ runner.environment == 'github-hosted' }}
 
+      # Self-hosted runners use the machine's already-installed Rust as-is.
       - name: Install Rust toolchain
+        if: runner.environment == 'github-hosted'
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
 
       - name: Cache Cargo registry & build
+        if: runner.environment == 'github-hosted'
         uses: Swatinem/rust-cache@v2
+
+      - name: Show Rust toolchain
+        run: |
+          rustc -V
+          cargo -V
 
       - name: Run workspace unit & integration tests
         run: cargo test --workspace
