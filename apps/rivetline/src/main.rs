@@ -256,6 +256,39 @@ const QUICK_SWATCHES: [[u8; 3]; 16] = [
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkspaceView {
+    View3D,
+    Split,
+    Pixel2D,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mirror2DMode {
+    Off,
+    Vehicle3D,
+    UvHorizontal,
+    UvVertical,
+}
+
+impl Mirror2DMode {
+    const ALL: [Self; 4] = [
+        Self::Off,
+        Self::Vehicle3D,
+        Self::UvHorizontal,
+        Self::UvVertical,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Vehicle3D => "3D Vehicle",
+            Self::UvHorizontal => "UV ↔",
+            Self::UvVertical => "UV ↕",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShapeFillModeUi {
     Solid,
     Image,
@@ -324,7 +357,7 @@ struct RivetlineApp {
     view_mode: ViewMode,
     light_yaw_rad: f32,
     exposure: f32,
-    show_2d_uv: bool,
+    workspace_view: WorkspaceView,
     active_tool: ActiveTool,
     brush: BrushSettings,
     /// Paint.NET-style Secondary color (right-click painting / `X` to swap with Primary).
@@ -354,6 +387,12 @@ struct RivetlineApp {
     uv_pan: egui::Vec2,
     /// Last UV point painted during a continuous drag stroke (prevents dotted gaps).
     last_uv_drag: Option<(usize, Vec2)>,
+    /// Paint.NET-style 2D Pixel Editor settings and drag state.
+    pixel_brush_size_px: u32,
+    pixel_snap: bool,
+    pixel_show_grid: bool,
+    mirror_2d: Mirror2DMode,
+    last_pixel_drag: Option<(usize, [i32; 2], Option<(usize, [i32; 2])>)>,
     /// Last 3D brush drag sample `(screen_pos, prev_primary_hit, prev_mirror_hit)`.
     last_3d_brush_drag: Option<Brush3dDragState>,
     /// Active rubber-band drag `(start_uv, current_uv, use_secondary)` for 2D Line / Shape tools.
@@ -385,6 +424,15 @@ struct RivetlineApp {
     last_export_dir: Option<PathBuf>,
     /// Cached egui 2D preview texture for the active slot `(slot_idx, revision, view_mode, handle)`.
     uv_preview_cache: Option<(usize, u64, ViewMode, bool, u64, egui::TextureHandle)>,
+    pixel_crop_cache: Option<(
+        usize,
+        u64,
+        ViewMode,
+        bool,
+        u64,
+        [u32; 4],
+        egui::TextureHandle,
+    )>,
     /// Text inputs for adding a new sibling `.blk` variant.
     new_variant_id: String,
     new_variant_old_prefix: String,
@@ -506,7 +554,7 @@ impl RivetlineApp {
             view_mode: ViewMode::FinalPbr,
             light_yaw_rad: 0.75,
             exposure: 1.05,
-            show_2d_uv: true,
+            workspace_view: WorkspaceView::Split,
             active_tool,
             brush: BrushSettings::default(),
             secondary_color: [242, 244, 246],
@@ -530,6 +578,11 @@ impl RivetlineApp {
             uv_zoom: 1.0,
             uv_pan: egui::Vec2::ZERO,
             last_uv_drag: None,
+            pixel_brush_size_px: 1,
+            pixel_snap: true,
+            pixel_show_grid: true,
+            mirror_2d: Mirror2DMode::Vehicle3D,
+            last_pixel_drag: None,
             last_3d_brush_drag: None,
             uv_shape_drag: None,
             line_3d_drag: None,
@@ -550,6 +603,7 @@ impl RivetlineApp {
             text_italic_deg: 0.0,
             last_export_dir: None,
             uv_preview_cache: None,
+            pixel_crop_cache: None,
             new_variant_id: String::new(),
             new_variant_old_prefix: String::new(),
             new_variant_new_prefix: String::new(),
@@ -709,7 +763,7 @@ impl RivetlineApp {
         if let Some(slot) = self.project.slots.get_mut(slot_idx) {
             slot.apply_external_rgba("External Edit (Live)", &tex);
             self.project.refresh_active_damage_previews();
-            self.uv_preview_cache = None;
+            self.invalidate_2d_caches();
         }
         let watcher = external_watch::ExternalFileWatcher::start(
             path.clone(),
@@ -738,7 +792,7 @@ impl RivetlineApp {
                     self.project.push_undo_for_slot(slot_idx);
                     self.project.slots[slot_idx].apply_external_rgba(&layer_name, &tex);
                     self.project.refresh_active_damage_previews();
-                    self.uv_preview_cache = None;
+                    self.invalidate_2d_caches();
                     self.status_line = format!(
                         "Live-reloaded {} ({}x{})",
                         path.file_name()
@@ -757,7 +811,7 @@ impl RivetlineApp {
                     self.project.push_undo_for_slot(slot_idx);
                     if self.project.slots[slot_idx].replace_decal_image(layer_idx, tex) {
                         self.project.refresh_active_damage_previews();
-                        self.uv_preview_cache = None;
+                        self.invalidate_2d_caches();
                         self.status_line = format!(
                             "Live-reloaded decal {}",
                             path.file_name().and_then(|s| s.to_str()).unwrap_or("decal")
@@ -837,7 +891,7 @@ impl RivetlineApp {
                 );
                 self.project = proj;
                 self.viewport_sync.invalidate_all();
-                self.uv_preview_cache = None;
+                self.invalidate_2d_caches();
                 self.reset_uv_view();
                 self.frame_camera();
             }
@@ -854,7 +908,7 @@ impl RivetlineApp {
         match self.project.attach_vehicle_pack(path) {
             Ok(()) => {
                 self.viewport_sync.invalidate_all();
-                self.uv_preview_cache = None;
+                self.invalidate_2d_caches();
                 self.frame_camera();
                 self.status_line = format!(
                     "Loaded 3D vehicle `{}` ({} tris, {} materials)",
@@ -877,7 +931,7 @@ impl RivetlineApp {
         match self.project.attach_external_mesh(path) {
             Ok(()) => {
                 self.viewport_sync.invalidate_all();
-                self.uv_preview_cache = None;
+                self.invalidate_2d_caches();
                 self.frame_camera();
                 self.status_line = format!(
                     "Imported 3D mesh `{}` ({} tris, {} materials)",
@@ -1260,6 +1314,129 @@ impl RivetlineApp {
             .map(|(_, _, _, _, _, h)| (h.id(), [slot.width, slot.height]))
     }
 
+    fn invalidate_2d_caches(&mut self) {
+        self.uv_preview_cache = None;
+        self.pixel_crop_cache = None;
+    }
+
+    /// Build a crisp NEAREST-filtered 1:1 native-pixel crop texture for the Paint.NET-style
+    /// `2D Pixel` Editor view covering visible texel rectangle `[vx0..vx1, vy0..vy1]`.
+    fn ensure_2d_pixel_crop_texture(
+        &mut self,
+        ctx: &egui::Context,
+        vis: [u32; 4],
+    ) -> Option<(egui::TextureId, [u32; 4], [u32; 2])> {
+        self.project.refresh_active_damage_previews();
+        let slot_idx = self.project.active_slot;
+        let slot = self.project.slots.get(slot_idx)?;
+        let sw = slot.width.max(1);
+        let sh = slot.height.max(1);
+        let vx0 = vis[0].min(sw - 1);
+        let vy0 = vis[1].min(sh - 1);
+        let vx1 = vis[2].clamp(vx0 + 1, sw);
+        let vy1 = vis[3].clamp(vy0 + 1, sh);
+        let vis_clamped = [vx0, vy0, vx1, vy1];
+
+        let use_damaged = self.project.preview_damaged
+            && slot.damage_settings.enabled
+            && slot.damage_preview.is_some();
+        let dmg_rev = if use_damaged { slot.damage_revision } else { 0 };
+
+        if let Some((c_slot, c_rev, c_mode, c_dmg, c_dmg_rev, c_vis, ref handle)) =
+            self.pixel_crop_cache
+            && c_slot == slot_idx
+            && c_rev == slot.revision
+            && c_mode == self.view_mode
+            && c_dmg == use_damaged
+            && c_dmg_rev == dmg_rev
+            && c_vis == vis_clamped
+        {
+            return Some((handle.id(), vis_clamped, [sw, sh]));
+        }
+
+        let (albedo_buf, mr_buf, nrm_buf) =
+            if use_damaged && let Some(ref dmg) = slot.damage_preview {
+                (&dmg.albedo_rgba, &dmg.mr_rgba, &dmg.normal_gl_rgba)
+            } else {
+                (
+                    &slot.composited_albedo_rgba,
+                    &slot.composited_mr_rgba,
+                    &slot.composited_normal_gl_rgba,
+                )
+            };
+
+        let crop_w = vx1 - vx0;
+        let crop_h = vy1 - vy0;
+        let max_dim = 1024u32;
+        let scale = (crop_w.max(crop_h) as f32 / max_dim as f32).max(1.0);
+        let out_w = ((crop_w as f32 / scale).round() as usize).max(1);
+        let out_h = ((crop_h as f32 / scale).round() as usize).max(1);
+        let sw_u = sw as usize;
+
+        let mut pixels = Vec::with_capacity(out_w * out_h);
+        for oy in 0..out_h {
+            let sy = (vy0 as usize + oy * crop_h as usize / out_h).min(sh as usize - 1);
+            for ox in 0..out_w {
+                let sx = (vx0 as usize + ox * crop_w as usize / out_w).min(sw_u - 1);
+                let i = (sy * sw_u + sx) * 4;
+                let col = match self.view_mode {
+                    ViewMode::FinalPbr | ViewMode::Albedo | ViewMode::UvChecker => {
+                        let p = &albedo_buf[i..i + 4];
+                        if use_damaged && p[3] < 30 {
+                            let checker = ((sx / 16) + (sy / 16)) & 1 == 0;
+                            if checker {
+                                egui::Color32::from_rgb(36, 40, 48)
+                            } else {
+                                egui::Color32::from_rgb(20, 22, 28)
+                            }
+                        } else {
+                            egui::Color32::from_rgb(p[0], p[1], p[2])
+                        }
+                    }
+                    ViewMode::CamoMask => {
+                        let a = albedo_buf[i + 3];
+                        egui::Color32::from_rgb(a, a, a)
+                    }
+                    ViewMode::Roughness => {
+                        let r = mr_buf[i + 1];
+                        egui::Color32::from_rgb(r, r, r)
+                    }
+                    ViewMode::Metallic => {
+                        let m = mr_buf[i + 2];
+                        egui::Color32::from_rgb(m, m, m)
+                    }
+                    ViewMode::Normals => {
+                        let n = &nrm_buf[i..i + 4];
+                        egui::Color32::from_rgb(n[0], n[1], n[2])
+                    }
+                };
+                pixels.push(col);
+            }
+        }
+
+        let color_img = egui::ColorImage {
+            size: [out_w, out_h],
+            source_size: egui::Vec2::new(out_w as f32, out_h as f32),
+            pixels,
+        };
+        let handle = ctx.load_texture(
+            format!("wt_pixel_crop_{slot_idx}"),
+            color_img,
+            egui::TextureOptions::NEAREST,
+        );
+        let tex_id = handle.id();
+        self.pixel_crop_cache = Some((
+            slot_idx,
+            slot.revision,
+            self.view_mode,
+            use_damaged,
+            dmg_rev,
+            vis_clamped,
+            handle,
+        ));
+        Some((tex_id, vis_clamped, [sw, sh]))
+    }
+
     fn brush_for_secondary(&self, use_secondary: bool) -> BrushSettings {
         let mut b = self.brush;
         if use_secondary {
@@ -1638,7 +1815,7 @@ impl RivetlineApp {
                                 }
                                 self.project.refresh_active_damage_previews();
                             }
-                            self.uv_preview_cache = None;
+                            self.invalidate_2d_caches();
                         }
                     }
 
@@ -1672,8 +1849,42 @@ impl RivetlineApp {
                         {
                             self.frame_camera();
                         }
-                        if theme::pill_toggle(ui, self.show_2d_uv, "2D UV").clicked() {
-                            self.show_2d_uv = !self.show_2d_uv;
+                        if theme::pill_toggle(
+                            ui,
+                            self.workspace_view == WorkspaceView::Pixel2D,
+                            "2D Pixel",
+                        )
+                        .on_hover_text(
+                            "Full Paint.NET-style 2D pixel-by-pixel editor with live mirroring",
+                        )
+                        .clicked()
+                        {
+                            self.workspace_view = WorkspaceView::Pixel2D;
+                            self.pixel_crop_cache = None;
+                            if self.mirror_2d == Mirror2DMode::Vehicle3D {
+                                self.project
+                                    .ensure_slot_baked_maps(self.project.active_slot);
+                            }
+                        }
+                        if theme::pill_toggle(
+                            ui,
+                            self.workspace_view == WorkspaceView::Split,
+                            "Split",
+                        )
+                        .on_hover_text("Side-by-side 3D viewport + 2D UV canvas")
+                        .clicked()
+                        {
+                            self.workspace_view = WorkspaceView::Split;
+                        }
+                        if theme::pill_toggle(
+                            ui,
+                            self.workspace_view == WorkspaceView::View3D,
+                            "3D",
+                        )
+                        .on_hover_text("Full-width 3D PBR viewport")
+                        .clicked()
+                        {
+                            self.workspace_view = WorkspaceView::View3D;
                         }
                     });
                 });
@@ -2683,7 +2894,7 @@ impl RivetlineApp {
                                     self.project.mesh_revision =
                                         self.project.mesh_revision.wrapping_add(1);
                                 }
-                                self.uv_preview_cache = None;
+                                self.invalidate_2d_caches();
                             }
 
                             if let Some(slot) =
@@ -3019,7 +3230,7 @@ impl RivetlineApp {
                             });
                             if dmg_changed {
                                 self.project.refresh_active_damage_previews();
-                                self.uv_preview_cache = None;
+                                self.invalidate_2d_caches();
                             }
                         } else {
                             theme::section_card(ui, "Tank Camo Preview", |ui| {
@@ -4127,35 +4338,38 @@ impl RivetlineApp {
             .frame(canvas_frame)
             .show(ui, |ui| {
                 let total_rect = ui.available_rect_before_wrap();
-                let (rect_3d, rect_2d) = if self.show_2d_uv {
-                    let split_x = total_rect.left() + total_rect.width() * 0.56;
-                    let left = egui::Rect::from_min_max(
-                        total_rect.min,
-                        egui::pos2(split_x - 1.0, total_rect.max.y),
-                    );
-                    let right = egui::Rect::from_min_max(
-                        egui::pos2(split_x + 1.0, total_rect.min.y),
-                        total_rect.max,
-                    );
-                    // Crisp subtle divider between 3D and 2D panes
-                    ui.painter().line_segment(
-                        [
-                            egui::pos2(split_x, total_rect.top()),
-                            egui::pos2(split_x, total_rect.bottom()),
-                        ],
-                        egui::Stroke::new(1.0, theme::colors::CARD_BORDER),
-                    );
-                    (left, Some(right))
-                } else {
-                    (total_rect, None)
+                let (rect_3d, rect_2d) = match self.workspace_view {
+                    WorkspaceView::View3D => (Some(total_rect), None),
+                    WorkspaceView::Split => {
+                        let split_x = total_rect.left() + total_rect.width() * 0.56;
+                        let left = egui::Rect::from_min_max(
+                            total_rect.min,
+                            egui::pos2(split_x - 1.0, total_rect.max.y),
+                        );
+                        let right = egui::Rect::from_min_max(
+                            egui::pos2(split_x + 1.0, total_rect.min.y),
+                            total_rect.max,
+                        );
+                        // Crisp subtle divider between 3D and 2D panes
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(split_x, total_rect.top()),
+                                egui::pos2(split_x, total_rect.bottom()),
+                            ],
+                            egui::Stroke::new(1.0, theme::colors::CARD_BORDER),
+                        );
+                        (Some(left), Some(right))
+                    }
+                    WorkspaceView::Pixel2D => (None, Some(total_rect)),
                 };
 
                 let space_held = ctx.input(|i| i.key_down(egui::Key::Space));
+                let ppp = ctx.pixels_per_point();
 
                 // 1. 3D Hardware wgpu Viewport
+                if let Some(rect_3d) = rect_3d {
                 let resp_3d = ui.allocate_rect(rect_3d, egui::Sense::click_and_drag());
                 let aspect = (rect_3d.width().max(1.0)) / (rect_3d.height().max(1.0));
-                let ppp = ctx.pixels_per_point();
 
                 // Handle 3D camera + interactive transform gizmo + Paint.NET-style 3D tools
                 if resp_3d.hovered() {
@@ -4863,23 +5077,34 @@ impl RivetlineApp {
                     "Right-drag / Space: Orbit  ·  [ / ]: Size  ·  X: Swap Color",
                     None,
                 );
+                }
 
-                // 2. Synchronized Paint.NET-Style 2D UV Canvas (Zoom, Pan, Smooth Brush, Fill, Picker, Line, Shapes)
+                // 2. Synchronized Paint.NET-Style 2D UV / Pixel Editor Canvas
                 if let Some(r2d) = rect_2d {
+                    let is_pixel_mode = self.workspace_view == WorkspaceView::Pixel2D;
                     let p2d = ui.painter().with_clip_rect(r2d);
                     p2d.rect_filled(r2d, 0.0, theme::colors::CANVAS_BG);
                     let pane_resp = ui.allocate_rect(r2d, egui::Sense::click_and_drag());
 
-                    if let Some((tex_id, [tw, th])) = self.ensure_2d_uv_texture(&ctx) {
+                    let slot_dims = self
+                        .project
+                        .slots
+                        .get(self.project.active_slot)
+                        .map(|s| [s.width.max(1), s.height.max(1)]);
+
+                    if let Some([tw, th]) = slot_dims {
                         let tex_aspect = tw as f32 / th.max(1) as f32;
-                        let pad = 20.0;
+                        let pad = if is_pixel_mode { 14.0 } else { 20.0 };
+                        let top_bar_h = if is_pixel_mode { 46.0 } else { 36.0 };
                         let avail_w = (r2d.width() - pad * 2.0).max(16.0);
-                        let avail_h = (r2d.height() - pad * 2.0 - 36.0).max(16.0);
+                        let avail_h = (r2d.height() - pad * 2.0 - top_bar_h).max(16.0);
                         let (base_w, base_h) = if avail_w / avail_h > tex_aspect {
                             (avail_h * tex_aspect, avail_h)
                         } else {
                             (avail_w, avail_w / tex_aspect)
                         };
+                        let y_off = if is_pixel_mode { 18.0 } else { 12.0 };
+                        let max_zoom = if is_pixel_mode { 64.0 } else { 16.0 };
 
                         // Paint.NET-style zoom around pointer via scroll wheel
                         if pane_resp.hovered() {
@@ -4887,9 +5112,9 @@ impl RivetlineApp {
                             if scroll.abs() > 0.01 {
                                 let factor = (1.0 + scroll * 0.0025).clamp(0.75, 1.35);
                                 let old_zoom = self.uv_zoom;
-                                let new_zoom = (old_zoom * factor).clamp(0.25, 16.0);
+                                let new_zoom = (old_zoom * factor).clamp(0.25, max_zoom);
                                 if let Some(ptr) = ctx.input(|i| i.pointer.hover_pos()) {
-                                    let base_center = r2d.center() + egui::vec2(0.0, 12.0);
+                                    let base_center = r2d.center() + egui::vec2(0.0, y_off);
                                     let rel = ptr - (base_center + self.uv_pan);
                                     self.uv_pan -= rel * (new_zoom / old_zoom - 1.0);
                                 }
@@ -4908,28 +5133,146 @@ impl RivetlineApp {
                         let dw = base_w * self.uv_zoom;
                         let dh = base_h * self.uv_zoom;
                         let img_rect = egui::Rect::from_center_size(
-                            r2d.center() + egui::vec2(0.0, 12.0) + self.uv_pan,
+                            r2d.center() + egui::vec2(0.0, y_off) + self.uv_pan,
                             egui::vec2(dw, dh),
                         );
+                        let px_to_sc_w = img_rect.width() / tw as f32;
+                        let px_to_sc_h = img_rect.height() / th as f32;
 
-                        p2d.image(
-                            tex_id,
-                            img_rect,
-                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                            egui::Color32::WHITE,
-                        );
+                        if is_pixel_mode {
+                            // Compute visible texel crop for crisp 1:1 NEAREST rendering
+                            let vx0 = ((r2d.left() - img_rect.left()) / px_to_sc_w)
+                                .floor()
+                                .clamp(0.0, (tw - 1) as f32) as u32;
+                            let vy0 = ((r2d.top() - img_rect.top()) / px_to_sc_h)
+                                .floor()
+                                .clamp(0.0, (th - 1) as f32) as u32;
+                            let vx1 = ((r2d.right() - img_rect.left()) / px_to_sc_w)
+                                .ceil()
+                                .clamp((vx0 + 1) as f32, tw as f32) as u32;
+                            let vy1 = ((r2d.bottom() - img_rect.top()) / px_to_sc_h)
+                                .ceil()
+                                .clamp((vy0 + 1) as f32, th as f32) as u32;
+
+                            if let Some((tex_id, [cx0, cy0, cx1, cy1], _)) =
+                                self.ensure_2d_pixel_crop_texture(&ctx, [vx0, vy0, vx1, vy1])
+                            {
+                                let sub_rect = egui::Rect::from_min_max(
+                                    egui::pos2(
+                                        img_rect.left() + cx0 as f32 * px_to_sc_w,
+                                        img_rect.top() + cy0 as f32 * px_to_sc_h,
+                                    ),
+                                    egui::pos2(
+                                        img_rect.left() + cx1 as f32 * px_to_sc_w,
+                                        img_rect.top() + cy1 as f32 * px_to_sc_h,
+                                    ),
+                                );
+                                p2d.image(
+                                    tex_id,
+                                    sub_rect,
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(0.0, 0.0),
+                                        egui::pos2(1.0, 1.0),
+                                    ),
+                                    egui::Color32::WHITE,
+                                );
+
+                                // Paint.NET pixel grid when zoomed in >= 6 pts per texel
+                                if self.pixel_show_grid && px_to_sc_w >= 6.0 && px_to_sc_h >= 6.0 {
+                                    let grid_stroke = egui::Stroke::new(
+                                        0.75,
+                                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 34),
+                                    );
+                                    for x in cx0..=cx1 {
+                                        let sx = img_rect.left() + x as f32 * px_to_sc_w;
+                                        p2d.line_segment(
+                                            [
+                                                egui::pos2(sx, sub_rect.top()),
+                                                egui::pos2(sx, sub_rect.bottom()),
+                                            ],
+                                            grid_stroke,
+                                        );
+                                    }
+                                    for y in cy0..=cy1 {
+                                        let sy = img_rect.top() + y as f32 * px_to_sc_h;
+                                        p2d.line_segment(
+                                            [
+                                                egui::pos2(sub_rect.left(), sy),
+                                                egui::pos2(sub_rect.right(), sy),
+                                            ],
+                                            grid_stroke,
+                                        );
+                                    }
+                                }
+                            }
+                        } else if let Some((tex_id, _)) = self.ensure_2d_uv_texture(&ctx) {
+                            p2d.image(
+                                tex_id,
+                                img_rect,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                egui::Color32::WHITE,
+                            );
+                        }
+
                         p2d.rect_stroke(
                             img_rect,
-                            egui::CornerRadius::same(4),
+                            egui::CornerRadius::same(if is_pixel_mode { 0 } else { 4 }),
                             egui::Stroke::new(1.0, theme::colors::CARD_BORDER),
                             egui::StrokeKind::Outside,
                         );
+
+                        // Dashed cyan symmetry guide line for UV Horizontal / UV Vertical mirroring
+                        let sym_stroke = egui::Stroke::new(
+                            1.5,
+                            egui::Color32::from_rgba_unmultiplied(34, 211, 238, 195),
+                        );
+                        match self.mirror_2d {
+                            Mirror2DMode::UvHorizontal => {
+                                let mx = img_rect.center().x;
+                                let mut y = img_rect.top().max(r2d.top());
+                                let y_end = img_rect.bottom().min(r2d.bottom());
+                                while y < y_end {
+                                    p2d.line_segment(
+                                        [
+                                            egui::pos2(mx, y),
+                                            egui::pos2(mx, (y + 8.0).min(y_end)),
+                                        ],
+                                        sym_stroke,
+                                    );
+                                    y += 14.0;
+                                }
+                            }
+                            Mirror2DMode::UvVertical => {
+                                let my = img_rect.center().y;
+                                let mut x = img_rect.left().max(r2d.left());
+                                let x_end = img_rect.right().min(r2d.right());
+                                while x < x_end {
+                                    p2d.line_segment(
+                                        [
+                                            egui::pos2(x, my),
+                                            egui::pos2((x + 8.0).min(x_end), my),
+                                        ],
+                                        sym_stroke,
+                                    );
+                                    x += 14.0;
+                                }
+                            }
+                            Mirror2DMode::Off | Mirror2DMode::Vehicle3D => {}
+                        }
 
                         let pos_to_uv = |pos: egui::Pos2| -> Vec2 {
                             Vec2::new(
                                 ((pos.x - img_rect.left()) / img_rect.width()).clamp(0.0, 1.0),
                                 ((pos.y - img_rect.top()) / img_rect.height()).clamp(0.0, 1.0),
                             )
+                        };
+                        let pos_to_px = |pos: egui::Pos2| -> [i32; 2] {
+                            let fx = ((pos.x - img_rect.left()) / px_to_sc_w).floor() as i32;
+                            let fy = ((pos.y - img_rect.top()) / px_to_sc_h).floor() as i32;
+                            [fx.clamp(0, tw as i32 - 1), fy.clamp(0, th as i32 - 1)]
                         };
                         let uv_to_pos = |uv: Vec2| -> egui::Pos2 {
                             egui::pos2(
@@ -5192,6 +5535,40 @@ impl RivetlineApp {
 
                             if let Some(pos) = pane_resp.interact_pointer_pos() {
                                 let uv = pos_to_uv(pos);
+                                let px = pos_to_px(pos);
+                                let resolve_mirror_uv = |proj: &mut SkinProject, slot_idx: usize, uv_in: Vec2| -> Option<(usize, Vec2)> {
+                                    match self.mirror_2d {
+                                        Mirror2DMode::Off => None,
+                                        Mirror2DMode::Vehicle3D => proj.mirror_uv_3d(slot_idx, uv_in),
+                                        Mirror2DMode::UvHorizontal => {
+                                            Some((slot_idx, Vec2::new(1.0 - uv_in.x, uv_in.y)))
+                                        }
+                                        Mirror2DMode::UvVertical => {
+                                            Some((slot_idx, Vec2::new(uv_in.x, 1.0 - uv_in.y)))
+                                        }
+                                    }
+                                };
+                                let resolve_mirror_px = |proj: &mut SkinProject, slot_idx: usize, px_in: [i32; 2], uv_in: Vec2| -> Option<(usize, [i32; 2])> {
+                                    match self.mirror_2d {
+                                        Mirror2DMode::Off => None,
+                                        Mirror2DMode::UvHorizontal => {
+                                            Some((slot_idx, [(tw as i32 - 1 - px_in[0]).max(0), px_in[1]]))
+                                        }
+                                        Mirror2DMode::UvVertical => {
+                                            Some((slot_idx, [px_in[0], (th as i32 - 1 - px_in[1]).max(0)]))
+                                        }
+                                        Mirror2DMode::Vehicle3D => {
+                                            let (ms, muv) = proj.mirror_uv_3d(slot_idx, uv_in)?;
+                                            let mslot = proj.slots.get(ms)?;
+                                            let mw = mslot.width.max(1) as i32;
+                                            let mh = mslot.height.max(1) as i32;
+                                            let mx = ((muv.x * mw as f32).floor() as i32).clamp(0, mw - 1);
+                                            let my = ((muv.y * mh as f32).floor() as i32).clamp(0, mh - 1);
+                                            Some((ms, [mx, my]))
+                                        }
+                                    }
+                                };
+
                                 match self.active_tool {
                                     ActiveTool::Brush | ActiveTool::Eraser
                                         if pri_down || sec_down || pri_click || sec_click =>
@@ -5201,24 +5578,120 @@ impl RivetlineApp {
                                         if pri_start || sec_start || pri_click || sec_click {
                                             self.project.push_undo_for_slot(active);
                                             self.last_uv_drag = None;
+                                            self.last_pixel_drag = None;
                                         }
                                         let b = self.brush_for_secondary(use_sec);
-                                        let prev = self
-                                            .last_uv_drag
-                                            .filter(|(s, _)| *s == active)
-                                            .map(|(_, p)| p)
-                                            .unwrap_or(uv);
-                                        if let Some(slot) = self.project.slots.get_mut(active) {
-                                            slot.paint_uv_line(prev, uv, b, erase);
+                                        if is_pixel_mode && self.pixel_snap {
+                                            let mirror_pt = resolve_mirror_px(
+                                                &mut self.project,
+                                                active,
+                                                px,
+                                                uv,
+                                            );
+                                            let (prev_px, prev_mirror) = self
+                                                .last_pixel_drag
+                                                .filter(|(s, _, _)| *s == active)
+                                                .map(|(_, p, m)| (p, m))
+                                                .unwrap_or((px, None));
+                                            if let Some(slot) = self.project.slots.get_mut(active) {
+                                                slot.paint_pixel_line(
+                                                    prev_px,
+                                                    px,
+                                                    self.pixel_brush_size_px,
+                                                    b,
+                                                    erase,
+                                                );
+                                            }
+                                            if let Some((ms, mp)) = mirror_pt {
+                                                let mp0 = match prev_mirror {
+                                                    Some((pms, pmp))
+                                                        if pms == ms
+                                                            && (mp[0] - pmp[0]).abs() <= 16
+                                                            && (mp[1] - pmp[1]).abs() <= 16 =>
+                                                    {
+                                                        pmp
+                                                    }
+                                                    _ => mp,
+                                                };
+                                                if ms != active
+                                                    && (pri_start
+                                                        || sec_start
+                                                        || pri_click
+                                                        || sec_click)
+                                                {
+                                                    self.project.push_undo_for_slot(ms);
+                                                }
+                                                if let Some(mslot) = self.project.slots.get_mut(ms)
+                                                {
+                                                    mslot.paint_pixel_line(
+                                                        mp0,
+                                                        mp,
+                                                        self.pixel_brush_size_px,
+                                                        b,
+                                                        erase,
+                                                    );
+                                                }
+                                            }
+                                            self.last_pixel_drag = Some((active, px, mirror_pt));
+                                        } else {
+                                            let prev = self
+                                                .last_uv_drag
+                                                .filter(|(s, _)| *s == active)
+                                                .map(|(_, p)| p)
+                                                .unwrap_or(uv);
+                                            let m_prev = resolve_mirror_uv(
+                                                &mut self.project,
+                                                active,
+                                                prev,
+                                            );
+                                            let m_cur = resolve_mirror_uv(
+                                                &mut self.project,
+                                                active,
+                                                uv,
+                                            );
+                                            if let Some(slot) = self.project.slots.get_mut(active) {
+                                                slot.paint_uv_line(prev, uv, b, erase);
+                                            }
+                                            if let Some((ms, muv)) = m_cur {
+                                                let m0 = match m_prev {
+                                                    Some((pms, pmuv))
+                                                        if pms == ms
+                                                            && pmuv.distance(muv) < 0.14 =>
+                                                    {
+                                                        pmuv
+                                                    }
+                                                    _ => muv,
+                                                };
+                                                if let Some(mslot) = self.project.slots.get_mut(ms)
+                                                {
+                                                    mslot.paint_uv_line(m0, muv, b, erase);
+                                                }
+                                            }
+                                            self.last_uv_drag = Some((active, uv));
                                         }
-                                        self.last_uv_drag = Some((active, uv));
                                     }
                                     ActiveTool::PaintBucket if pri_click || sec_click => {
                                         let b = self.brush_for_secondary(sec_click);
+                                        let m_uv = resolve_mirror_uv(&mut self.project, active, uv);
                                         self.project.push_undo_for_slot(active);
-                                        if let Some(slot) = self.project.slots.get_mut(active)
-                                            && slot.flood_fill_uv(uv, b, self.fill_tolerance_pct)
-                                        {
+                                        let mut filled = false;
+                                        if let Some(slot) = self.project.slots.get_mut(active) {
+                                            filled |=
+                                                slot.flood_fill_uv(uv, b, self.fill_tolerance_pct);
+                                        }
+                                        if let Some((ms, muv)) = m_uv {
+                                            if ms != active {
+                                                self.project.push_undo_for_slot(ms);
+                                            }
+                                            if let Some(mslot) = self.project.slots.get_mut(ms) {
+                                                filled |= mslot.flood_fill_uv(
+                                                    muv,
+                                                    b,
+                                                    self.fill_tolerance_pct,
+                                                );
+                                            }
+                                        }
+                                        if filled {
                                             self.status_line = format!(
                                                 "Flood-filled 2D UV region (tolerance {:.0}%)",
                                                 self.fill_tolerance_pct
@@ -5362,6 +5835,7 @@ impl RivetlineApp {
                             // Commit Line / Shape rubber-band on mouse release
                             if pane_resp.drag_stopped() {
                                 self.last_uv_drag = None;
+                                self.last_pixel_drag = None;
                                 if let Some((start_uv, end_uv, use_sec)) = self.uv_shape_drag.take()
                                 {
                                     let b = self.brush_for_secondary(use_sec);
@@ -5371,13 +5845,114 @@ impl RivetlineApp {
                                         None
                                     };
                                     self.project.push_undo_for_slot(active);
-                                    if let Some(slot) = self.project.slots.get_mut(active) {
-                                        match self.active_tool {
-                                            ActiveTool::Line => {
-                                                slot.paint_uv_line(start_uv, end_uv, b, false);
+                                    match self.active_tool {
+                                        ActiveTool::Line => {
+                                            let uv_to_px = |u: Vec2| -> [i32; 2] {
+                                                [
+                                                    ((u.x * tw as f32).floor() as i32)
+                                                        .clamp(0, tw as i32 - 1),
+                                                    ((u.y * th as f32).floor() as i32)
+                                                        .clamp(0, th as i32 - 1),
+                                                ]
+                                            };
+                                            let m0 = match self.mirror_2d {
+                                                Mirror2DMode::Off => None,
+                                                Mirror2DMode::Vehicle3D => {
+                                                    self.project.mirror_uv_3d(active, start_uv)
+                                                }
+                                                Mirror2DMode::UvHorizontal => Some((
+                                                    active,
+                                                    Vec2::new(1.0 - start_uv.x, start_uv.y),
+                                                )),
+                                                Mirror2DMode::UvVertical => Some((
+                                                    active,
+                                                    Vec2::new(start_uv.x, 1.0 - start_uv.y),
+                                                )),
+                                            };
+                                            let m1 = match self.mirror_2d {
+                                                Mirror2DMode::Off => None,
+                                                Mirror2DMode::Vehicle3D => {
+                                                    self.project.mirror_uv_3d(active, end_uv)
+                                                }
+                                                Mirror2DMode::UvHorizontal => Some((
+                                                    active,
+                                                    Vec2::new(1.0 - end_uv.x, end_uv.y),
+                                                )),
+                                                Mirror2DMode::UvVertical => Some((
+                                                    active,
+                                                    Vec2::new(end_uv.x, 1.0 - end_uv.y),
+                                                )),
+                                            };
+                                            if is_pixel_mode && self.pixel_snap {
+                                                let p0 = uv_to_px(start_uv);
+                                                let p1 = uv_to_px(end_uv);
+                                                if let Some(slot) =
+                                                    self.project.slots.get_mut(active)
+                                                {
+                                                    slot.paint_pixel_line(
+                                                        p0,
+                                                        p1,
+                                                        self.pixel_brush_size_px,
+                                                        b,
+                                                        false,
+                                                    );
+                                                }
+                                                if let (Some((ms0, mu0)), Some((ms1, mu1))) =
+                                                    (m0, m1)
+                                                    && ms0 == ms1
+                                                {
+                                                    if ms0 != active {
+                                                        self.project.push_undo_for_slot(ms0);
+                                                    }
+                                                    if let Some(mslot) =
+                                                        self.project.slots.get_mut(ms0)
+                                                    {
+                                                        let mw = mslot.width.max(1) as i32;
+                                                        let mh = mslot.height.max(1) as i32;
+                                                        let mp0 = [
+                                                            ((mu0.x * mw as f32).floor() as i32)
+                                                                .clamp(0, mw - 1),
+                                                            ((mu0.y * mh as f32).floor() as i32)
+                                                                .clamp(0, mh - 1),
+                                                        ];
+                                                        let mp1 = [
+                                                            ((mu1.x * mw as f32).floor() as i32)
+                                                                .clamp(0, mw - 1),
+                                                            ((mu1.y * mh as f32).floor() as i32)
+                                                                .clamp(0, mh - 1),
+                                                        ];
+                                                        mslot.paint_pixel_line(
+                                                            mp0,
+                                                            mp1,
+                                                            self.pixel_brush_size_px,
+                                                            b,
+                                                            false,
+                                                        );
+                                                    }
+                                                }
+                                                self.status_line = format!(
+                                                    "Drew {}px pixel line",
+                                                    self.pixel_brush_size_px
+                                                );
+                                            } else {
+                                                if let Some(slot) =
+                                                    self.project.slots.get_mut(active)
+                                                {
+                                                    slot.paint_uv_line(start_uv, end_uv, b, false);
+                                                }
+                                                if let (Some((ms0, mu0)), Some((ms1, mu1))) =
+                                                    (m0, m1)
+                                                    && ms0 == ms1
+                                                    && let Some(mslot) =
+                                                        self.project.slots.get_mut(ms0)
+                                                {
+                                                    mslot.paint_uv_line(mu0, mu1, b, false);
+                                                }
                                                 self.status_line = "Drew straight 2D line".into();
                                             }
-                                            ActiveTool::Shape => {
+                                        }
+                                        ActiveTool::Shape => {
+                                            if let Some(slot) = self.project.slots.get_mut(active) {
                                                 let w = (end_uv.x - start_uv.x).abs().max(0.002);
                                                 let h = (end_uv.y - start_uv.y).abs().max(0.002);
                                                 let cx = (start_uv.x + end_uv.x) * 0.5;
@@ -5412,8 +5987,8 @@ impl RivetlineApp {
                                                     );
                                                 }
                                             }
-                                            _ => {}
                                         }
+                                        _ => {}
                                     }
                                 }
                             }
@@ -5495,54 +6070,263 @@ impl RivetlineApp {
                             );
                         }
 
-                        // Live Paint.NET brush/eraser cursor ring on 2D UV hover
-                        if self.active_tool.uses_brush_stroke()
+                        // Live Paint.NET pixel box / brush ring cursor on 2D hover
+                        let hovered_px = pane_resp
+                            .hover_pos()
+                            .filter(|ptr| img_rect.contains(*ptr))
+                            .map(|ptr| (ptr, pos_to_px(ptr), pos_to_uv(ptr)));
+                        if let Some((ptr, [hpx, hpy], huv)) = hovered_px
                             && !space_held
-                            && let Some(ptr) = pane_resp.hover_pos()
-                            && img_rect.contains(ptr)
                         {
-                            let r_px = (self.brush.radius_uv * img_rect.width()).max(1.0);
-                            p2d.circle_stroke(
-                                ptr,
-                                r_px,
-                                egui::Stroke::new(
-                                    1.2,
-                                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 210),
-                                ),
-                            );
-                            p2d.circle_stroke(
-                                ptr,
-                                r_px + 1.0,
-                                egui::Stroke::new(
-                                    1.0,
-                                    egui::Color32::from_rgba_unmultiplied(15, 18, 24, 180),
-                                ),
-                            );
+                            if is_pixel_mode
+                                && self.pixel_snap
+                                && matches!(
+                                    self.active_tool,
+                                    ActiveTool::Brush | ActiveTool::Eraser | ActiveTool::Line
+                                )
+                            {
+                                let sz = self.pixel_brush_size_px.clamp(1, 64) as i32;
+                                let (bx0, bx1, by0, by1) = if sz == 1 {
+                                    (hpx, hpx + 1, hpy, hpy + 1)
+                                } else if sz == 2 {
+                                    (hpx, hpx + 2, hpy, hpy + 2)
+                                } else {
+                                    let half = sz / 2;
+                                    (
+                                        hpx - half,
+                                        hpx + (sz - half),
+                                        hpy - half,
+                                        hpy + (sz - half),
+                                    )
+                                };
+                                let box_r = egui::Rect::from_min_max(
+                                    egui::pos2(
+                                        img_rect.left() + bx0 as f32 * px_to_sc_w,
+                                        img_rect.top() + by0 as f32 * px_to_sc_h,
+                                    ),
+                                    egui::pos2(
+                                        img_rect.left() + bx1 as f32 * px_to_sc_w,
+                                        img_rect.top() + by1 as f32 * px_to_sc_h,
+                                    ),
+                                );
+                                p2d.rect_stroke(
+                                    box_r,
+                                    0.0,
+                                    egui::Stroke::new(1.5, egui::Color32::WHITE),
+                                    egui::StrokeKind::Outside,
+                                );
+                                p2d.rect_stroke(
+                                    box_r.expand(1.0),
+                                    0.0,
+                                    egui::Stroke::new(
+                                        1.0,
+                                        egui::Color32::from_rgba_unmultiplied(15, 18, 24, 210),
+                                    ),
+                                    egui::StrokeKind::Outside,
+                                );
+                                // Mirrored cyan pixel cursor box (same slot)
+                                let m_same_slot = match self.mirror_2d {
+                                    Mirror2DMode::Off => None,
+                                    Mirror2DMode::UvHorizontal => {
+                                        Some([(tw as i32 - 1 - hpx).max(0), hpy])
+                                    }
+                                    Mirror2DMode::UvVertical => {
+                                        Some([hpx, (th as i32 - 1 - hpy).max(0)])
+                                    }
+                                    Mirror2DMode::Vehicle3D => self
+                                        .project
+                                        .mirror_uv_3d_readonly(self.project.active_slot, huv)
+                                        .filter(|(ms, _)| *ms == self.project.active_slot)
+                                        .map(|(_, muv)| {
+                                            [
+                                                ((muv.x * tw as f32).floor() as i32)
+                                                    .clamp(0, tw as i32 - 1),
+                                                ((muv.y * th as f32).floor() as i32)
+                                                    .clamp(0, th as i32 - 1),
+                                            ]
+                                        }),
+                                };
+                                if let Some([mx, my]) = m_same_slot {
+                                    let (mbx0, mbx1, mby0, mby1) = if sz == 1 {
+                                        (mx, mx + 1, my, my + 1)
+                                    } else if sz == 2 {
+                                        (mx, mx + 2, my, my + 2)
+                                    } else {
+                                        let half = sz / 2;
+                                        (
+                                            mx - half,
+                                            mx + (sz - half),
+                                            my - half,
+                                            my + (sz - half),
+                                        )
+                                    };
+                                    let m_rect = egui::Rect::from_min_max(
+                                        egui::pos2(
+                                            img_rect.left() + mbx0 as f32 * px_to_sc_w,
+                                            img_rect.top() + mby0 as f32 * px_to_sc_h,
+                                        ),
+                                        egui::pos2(
+                                            img_rect.left() + mbx1 as f32 * px_to_sc_w,
+                                            img_rect.top() + mby1 as f32 * px_to_sc_h,
+                                        ),
+                                    );
+                                    p2d.rect_stroke(
+                                        m_rect,
+                                        0.0,
+                                        egui::Stroke::new(
+                                            1.5,
+                                            egui::Color32::from_rgb(34, 211, 238),
+                                        ),
+                                        egui::StrokeKind::Outside,
+                                    );
+                                }
+                            } else if self.active_tool.uses_brush_stroke() {
+                                let r_px = (self.brush.radius_uv * img_rect.width()).max(1.0);
+                                p2d.circle_stroke(
+                                    ptr,
+                                    r_px,
+                                    egui::Stroke::new(
+                                        1.2,
+                                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 210),
+                                    ),
+                                );
+                                p2d.circle_stroke(
+                                    ptr,
+                                    r_px + 1.0,
+                                    egui::Stroke::new(
+                                        1.0,
+                                        egui::Color32::from_rgba_unmultiplied(15, 18, 24, 180),
+                                    ),
+                                );
+                            }
                         }
 
                         let zoom_pct = (self.uv_zoom * 100.0).round() as i32;
-                        theme::draw_hud_pill(
-                            ui.painter(),
-                            r2d.left_top() + egui::vec2(12.0, 12.0),
-                            egui::Align2::LEFT_TOP,
-                            &format!("2D UV Canvas  ·  {tw}×{th}  ·  {zoom_pct}%"),
-                            Some(theme::colors::PURPLE),
-                        );
+                        if is_pixel_mode {
+                            // Floating Paint.NET-style 2D Pixel Editor toolbar strip
+                            let bar_rect = egui::Rect::from_min_max(
+                                r2d.left_top() + egui::vec2(10.0, 8.0),
+                                egui::pos2(r2d.right() - 10.0, r2d.top() + 40.0),
+                            );
+                            ui.painter().rect(
+                                bar_rect,
+                                egui::CornerRadius::same(7),
+                                egui::Color32::from_rgba_unmultiplied(19, 23, 30, 235),
+                                egui::Stroke::new(1.0, theme::colors::CARD_BORDER),
+                                egui::StrokeKind::Inside,
+                            );
+                            let mut bar_ui = ui.new_child(
+                                egui::UiBuilder::new().max_rect(bar_rect.shrink2(egui::vec2(8.0, 3.0))),
+                            );
+                            bar_ui.horizontal_centered(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                if theme::pill_toggle(ui, self.pixel_snap, "Pixel Snap")
+                                    .on_hover_text("Hard-edge integer pixel drawing (zero AA bleed)")
+                                    .clicked()
+                                {
+                                    self.pixel_snap = !self.pixel_snap;
+                                }
+                                ui.separator();
+                                ui.label(
+                                    egui::RichText::new("Px:")
+                                        .size(11.0)
+                                        .color(theme::colors::TEXT_SECONDARY),
+                                );
+                                ui.add(
+                                    egui::DragValue::new(&mut self.pixel_brush_size_px)
+                                        .range(1..=64)
+                                        .speed(0.25)
+                                        .suffix("px"),
+                                );
+                                for sz in [1u32, 2, 4, 8] {
+                                    if theme::pill_toggle(
+                                        ui,
+                                        self.pixel_brush_size_px == sz,
+                                        &format!("{sz}"),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.pixel_brush_size_px = sz;
+                                    }
+                                }
+                                ui.separator();
+                                ui.label(
+                                    egui::RichText::new("Mirror:")
+                                        .size(11.0)
+                                        .color(theme::colors::TEXT_SECONDARY),
+                                );
+                                for mode in Mirror2DMode::ALL {
+                                    if theme::pill_toggle(
+                                        ui,
+                                        self.mirror_2d == mode,
+                                        mode.label(),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.mirror_2d = mode;
+                                        if mode == Mirror2DMode::Vehicle3D {
+                                            self.project.ensure_slot_baked_maps(
+                                                self.project.active_slot,
+                                            );
+                                        }
+                                    }
+                                }
+                                ui.separator();
+                                if theme::pill_toggle(ui, self.pixel_show_grid, "Grid")
+                                    .on_hover_text("Show 1px grid when zoomed in")
+                                    .clicked()
+                                {
+                                    self.pixel_show_grid = !self.pixel_show_grid;
+                                }
 
-                        if (self.uv_zoom - 1.0).abs() > 0.02 || self.uv_pan.length() > 1.0 {
-                            let fit_rect = egui::Rect::from_min_size(
-                                egui::pos2(r2d.right() - 56.0, r2d.top() + 12.0),
-                                egui::vec2(44.0, 24.0),
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .small_button("Fit")
+                                            .on_hover_text("Reset 2D zoom & pan (Ctrl+0)")
+                                            .clicked()
+                                        {
+                                            self.reset_uv_view();
+                                        }
+                                        let coord = hovered_px
+                                            .map(|(_, [x, y], _)| format!("({x}, {y})  ·  "))
+                                            .unwrap_or_default();
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{coord}{tw}×{th}  ·  {zoom_pct}%"
+                                            ))
+                                            .size(11.0)
+                                            .monospace()
+                                            .color(theme::colors::TEXT_SECONDARY),
+                                        );
+                                    },
+                                );
+                            });
+                        } else {
+                            theme::draw_hud_pill(
+                                ui.painter(),
+                                r2d.left_top() + egui::vec2(12.0, 12.0),
+                                egui::Align2::LEFT_TOP,
+                                &format!("2D UV Canvas  ·  {tw}×{th}  ·  {zoom_pct}%"),
+                                Some(theme::colors::PURPLE),
                             );
-                            let mut fit_ui = ui.new_child(
-                                egui::UiBuilder::new().max_rect(fit_rect),
-                            );
-                            if fit_ui
-                                .small_button("Fit")
-                                .on_hover_text("Reset 2D zoom & pan (Ctrl+0)")
-                                .clicked()
-                            {
-                                self.reset_uv_view();
+
+                            if (self.uv_zoom - 1.0).abs() > 0.02 || self.uv_pan.length() > 1.0 {
+                                let fit_rect = egui::Rect::from_min_size(
+                                    egui::pos2(r2d.right() - 56.0, r2d.top() + 12.0),
+                                    egui::vec2(44.0, 24.0),
+                                );
+                                let mut fit_ui = ui.new_child(
+                                    egui::UiBuilder::new().max_rect(fit_rect),
+                                );
+                                if fit_ui
+                                    .small_button("Fit")
+                                    .on_hover_text("Reset 2D zoom & pan (Ctrl+0)")
+                                    .clicked()
+                                {
+                                    self.reset_uv_view();
+                                }
                             }
                         }
                     }
@@ -5604,7 +6388,7 @@ impl eframe::App for RivetlineApp {
                             self.project = proj;
                             self.external_watcher = None;
                             self.viewport_sync.invalidate_all();
-                            self.uv_preview_cache = None;
+                            self.invalidate_2d_caches();
                             self.frame_camera();
                             self.reset_uv_view();
                             self.status_line = format!(
@@ -5646,6 +6430,7 @@ impl RivetlineApp {
                 if let Some(mode) = cap.view_mode {
                     self.view_mode = mode;
                     self.uv_preview_cache = None;
+                    self.pixel_crop_cache = None;
                 }
                 if let Some(tool) = cap.tool {
                     self.active_tool = tool;
@@ -5719,6 +6504,7 @@ impl RivetlineApp {
             self.view_mode = mode;
             self.project.camo_preview.enabled = camo_enabled;
             self.uv_preview_cache = None;
+            self.pixel_crop_cache = None;
         }
         cap.frames_in_step += 1;
 

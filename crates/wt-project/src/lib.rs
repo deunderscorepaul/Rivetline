@@ -1872,6 +1872,197 @@ impl TextureSlot {
         union
     }
 
+    /// Stamp a crisp hard-edged integer pixel block onto `layer_idx` without recompositing yet.
+    ///
+    /// - For `size_px <= 2`, stamps an exact `1×1` or `2×2` integer square centered at `(cx, cy)`.
+    /// - For `size_px >= 3`, stamps a hard-edged circular pixel disc with zero anti-aliasing bleed.
+    pub fn stamp_pixel_block_raw(
+        &mut self,
+        layer_idx: usize,
+        cx: i32,
+        cy: i32,
+        size_px: u32,
+        brush: BrushSettings,
+        erase: bool,
+    ) -> Option<DirtyRect> {
+        let w = self.width as i32;
+        let h = self.height as i32;
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let SkinLayerKind::Paint {
+            color_rgba,
+            roughness_ra,
+            metallic_ma,
+            camo_mask_ca,
+        } = &mut self.layers.get_mut(layer_idx)?.kind
+        else {
+            return None;
+        };
+
+        let sz = size_px.clamp(1, 64) as i32;
+        let (x_min, x_max, y_min, y_max) = if sz == 1 {
+            (cx, cx, cy, cy)
+        } else if sz == 2 {
+            (cx, cx + 1, cy, cy + 1)
+        } else {
+            let half = sz / 2;
+            (
+                cx - half,
+                cx + (sz - 1 - half),
+                cy - half,
+                cy + (sz - 1 - half),
+            )
+        };
+
+        let cx_f = (x_min + x_max) as f32 * 0.5;
+        let cy_f = (y_min + y_max) as f32 * 0.5;
+        let max_r = sz as f32 * 0.5;
+        let max_r_sq = max_r * max_r + 0.01;
+        let opacity = brush.opacity.clamp(0.0, 1.0);
+        if opacity <= 0.0 {
+            return None;
+        }
+
+        let bx0 = x_min.clamp(0, w - 1);
+        let by0 = y_min.clamp(0, h - 1);
+        let bx1 = x_max.clamp(0, w - 1);
+        let by1 = y_max.clamp(0, h - 1);
+        if bx0 > bx1 || by0 > by1 {
+            return None;
+        }
+
+        let wu = w as usize;
+        let mut changed = false;
+        for py in by0..=by1 {
+            for px in bx0..=bx1 {
+                if sz >= 3 {
+                    let dx = px as f32 - cx_f;
+                    let dy = py as f32 - cy_f;
+                    if dx * dx + dy * dy > max_r_sq {
+                        continue;
+                    }
+                }
+                let idx = (py as usize) * wu + (px as usize);
+                if erase {
+                    let keep = 1.0 - opacity;
+                    color_rgba[idx * 4 + 3] =
+                        (f32::from(color_rgba[idx * 4 + 3]) * keep).round() as u8;
+                    roughness_ra[idx * 2 + 1] =
+                        (f32::from(roughness_ra[idx * 2 + 1]) * keep).round() as u8;
+                    metallic_ma[idx * 2 + 1] =
+                        (f32::from(metallic_ma[idx * 2 + 1]) * keep).round() as u8;
+                    camo_mask_ca[idx * 2 + 1] =
+                        (f32::from(camo_mask_ca[idx * 2 + 1]) * keep).round() as u8;
+                } else {
+                    if brush.paint_color {
+                        let dst = &mut color_rgba[idx * 4..idx * 4 + 4];
+                        let prev_a = f32::from(dst[3]) / 255.0;
+                        let out_a = (opacity + prev_a * (1.0 - opacity)).clamp(0.0, 1.0);
+                        if out_a > 0.001 {
+                            for k in 0..3 {
+                                let p = f32::from(dst[k]) / 255.0;
+                                let s = f32::from(brush.color[k]) / 255.0;
+                                let blended = (s * opacity + p * prev_a * (1.0 - opacity)) / out_a;
+                                dst[k] = (blended * 255.0).round().clamp(0.0, 255.0) as u8;
+                            }
+                            dst[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                    let a_u8 = (opacity * 255.0).round().clamp(0.0, 255.0) as u8;
+                    if brush.paint_roughness {
+                        let dst = &mut roughness_ra[idx * 2..idx * 2 + 2];
+                        dst[0] = brush.roughness;
+                        dst[1] = dst[1].max(a_u8);
+                    }
+                    if brush.paint_metallic {
+                        let dst = &mut metallic_ma[idx * 2..idx * 2 + 2];
+                        dst[0] = brush.metallic;
+                        dst[1] = dst[1].max(a_u8);
+                    }
+                    if brush.paint_camo_mask {
+                        let dst = &mut camo_mask_ca[idx * 2..idx * 2 + 2];
+                        dst[0] = brush.camo_passthrough;
+                        dst[1] = dst[1].max(a_u8);
+                    }
+                }
+                changed = true;
+            }
+        }
+
+        changed.then_some(DirtyRect::new(
+            bx0 as u32,
+            by0 as u32,
+            (bx1 + 1) as u32,
+            (by1 + 1) as u32,
+        ))
+    }
+
+    /// Draw a crisp integer Bresenham pixel line from `p0` to `p1` (Paint.NET pixel-by-pixel mode)
+    /// and perform a single partial `recomposite_rect`.
+    pub fn paint_pixel_line(
+        &mut self,
+        p0: [i32; 2],
+        p1: [i32; 2],
+        size_px: u32,
+        brush: BrushSettings,
+        erase: bool,
+    ) -> bool {
+        let layer_idx = if erase {
+            let Some(i) = self.active_layer.filter(|&i| {
+                matches!(
+                    self.layers.get(i).map(|l| &l.kind),
+                    Some(SkinLayerKind::Paint { .. })
+                )
+            }) else {
+                return false;
+            };
+            i
+        } else {
+            self.ensure_active_paint_layer()
+        };
+
+        let mut x0 = p0[0];
+        let mut y0 = p0[1];
+        let x1 = p1[0];
+        let y1 = p1[1];
+        let dx = (x1 - x0).abs();
+        let dy = -(y1 - y0).abs();
+        let sx = if x0 < x1 { 1 } else { -1 };
+        let sy = if y0 < y1 { 1 } else { -1 };
+        let mut err = dx + dy;
+        let mut union: Option<DirtyRect> = None;
+
+        for _ in 0..16384 {
+            if let Some(d) = self.stamp_pixel_block_raw(layer_idx, x0, y0, size_px, brush, erase) {
+                union = Some(match union {
+                    Some(u) => u.union(d),
+                    None => d,
+                });
+            }
+            if x0 == x1 && y0 == y1 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x0 += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y0 += sy;
+            }
+        }
+
+        if let Some(dirty) = union {
+            let mr_changed = erase || brush.paint_roughness || brush.paint_metallic;
+            self.recomposite_rect(dirty, mr_changed);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Paint a single circular PBR dab onto the active paint layer (creating one if needed).
     pub fn paint_uv_dab(&mut self, uv: Vec2, brush: BrushSettings) -> bool {
         let layer_idx = self.ensure_active_paint_layer();
@@ -3273,6 +3464,59 @@ impl SkinProject {
             baked_count += 1;
         }
         baked_count
+    }
+
+    /// Ensure baked world-space maps exist for a single slot (fast low-ray bake if missing).
+    pub fn ensure_slot_baked_maps(&mut self, slot_idx: usize) -> bool {
+        let Some(slot) = self.slots.get(slot_idx) else {
+            return false;
+        };
+        if slot.baked_maps.is_some() {
+            return true;
+        }
+        if slot.is_stock_accessory {
+            return false;
+        }
+        let mats: Vec<usize> = self
+            .material_to_slot
+            .iter()
+            .enumerate()
+            .filter_map(|(m, &s)| (s == Some(slot_idx)).then_some(m))
+            .collect();
+        if mats.is_empty() {
+            return false;
+        }
+        let (sw, sh) = (slot.width, slot.height);
+        let maps = bake_slot_mesh_maps(&self.mesh, &self.bvh, &mats, sw, sh, 1024, 4);
+        self.slots[slot_idx].baked_maps = Some(maps);
+        true
+    }
+
+    /// Map a 2D UV coordinate on `slot_idx` to the opposite side of the 3D vehicle via
+    /// baked world-space position/normal caches and raycasting (read-only; returns `None`
+    /// if `baked_maps` have not been generated yet).
+    pub fn mirror_uv_3d_readonly(&self, slot_idx: usize, uv: Vec2) -> Option<(usize, Vec2)> {
+        let maps = self.slots.get(slot_idx)?.baked_maps.as_ref()?;
+        let (pos, nrm) = maps.sample_world(uv.x, uv.y)?;
+        let (mirror_pos, mirror_nrm) = self.mirror_point_and_normal(pos, nrm);
+        let ray = Ray {
+            origin: mirror_pos + mirror_nrm * 0.25,
+            dir: -mirror_nrm,
+        };
+        let (m_slot, _, _, m_uv) = self.pick_3d(ray)?;
+        Some((
+            m_slot,
+            Vec2::new(m_uv.x.rem_euclid(1.0), m_uv.y.rem_euclid(1.0)),
+        ))
+    }
+
+    /// Map a 2D UV coordinate on `slot_idx` to the opposite side of the 3D vehicle,
+    /// lazily baking `baked_maps` for `slot_idx` if needed.
+    pub fn mirror_uv_3d(&mut self, slot_idx: usize, uv: Vec2) -> Option<(usize, Vec2)> {
+        if !self.ensure_slot_baked_maps(slot_idx) {
+            return None;
+        }
+        self.mirror_uv_3d_readonly(slot_idx, uv)
     }
 
     /// Project a decal in true 3D world space at the raycast hit point across UV seams & curved surfaces.
@@ -5151,5 +5395,64 @@ mod tests {
         assert_eq!(slot.composited_albedo_rgba[0], 220);
         assert_eq!(slot.composited_albedo_rgba[1], 50);
         assert_eq!(slot.composited_albedo_rgba[2], 30);
+    }
+
+    #[test]
+    fn paint_pixel_line_draws_exact_1px_bresenham_pixels() {
+        let base_c =
+            RgbaTexture::new(32, 32, vec![100, 100, 100, 255].repeat(32 * 32)).expect("base");
+        let mut slot = TextureSlot::from_base_textures(
+            "px".into(),
+            "Pixel".into(),
+            VehiclePart::Airframe,
+            TextureRole::AlbedoColor,
+            Some(&base_c),
+            None,
+            None,
+            None,
+        );
+        let brush = BrushSettings {
+            opacity: 1.0,
+            paint_color: true,
+            color: [255, 0, 0],
+            paint_roughness: false,
+            paint_metallic: false,
+            paint_camo_mask: false,
+            ..Default::default()
+        };
+        assert!(slot.paint_pixel_line([4, 4], [8, 8], 1, brush, false));
+        for i in 4..=8 {
+            let off = (i * 32 + i) * 4;
+            assert_eq!(&slot.composited_albedo_rgba[off..off + 3], &[255, 0, 0]);
+        }
+        // Adjacent off-diagonal pixel must stay untouched (zero AA bleed).
+        let adj = (4 * 32 + 5) * 4;
+        assert_eq!(&slot.composited_albedo_rgba[adj..adj + 3], &[100, 100, 100]);
+
+        // Erase single pixel back to base color.
+        assert!(slot.paint_pixel_line([6, 6], [6, 6], 1, brush, true));
+        let mid = (6 * 32 + 6) * 4;
+        assert_eq!(&slot.composited_albedo_rgba[mid..mid + 3], &[100, 100, 100]);
+        // Neighbor on line stays painted.
+        let keep = (5 * 32 + 5) * 4;
+        assert_eq!(&slot.composited_albedo_rgba[keep..keep + 3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn mirror_uv_3d_finds_opposite_side_on_preview_mesh() {
+        let mut proj = SkinProject::empty_preview();
+        let ray = Ray {
+            origin: Vec3::new(3.0, 0.5, 0.0),
+            dir: Vec3::NEG_X,
+        };
+        let (slot_idx, _, _, hit_uv) = proj.pick_3d(ray).expect("hit preview mesh");
+        let mirrored = proj.mirror_uv_3d(slot_idx, hit_uv);
+        assert!(mirrored.is_some(), "expected opposite-side UV mirror hit");
+        let (m_slot, m_uv) = mirrored.unwrap();
+        assert_eq!(m_slot, slot_idx);
+        assert!(
+            m_uv.distance(hit_uv) > 0.01,
+            "mirrored UV should map to opposite side (hit={hit_uv:?}, mirror={m_uv:?})"
+        );
     }
 }
