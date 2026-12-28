@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to finalize (e.g. v0.1.7)"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -11,6 +17,7 @@ permissions:
 jobs:
   package:
     name: Package (${{ matrix.target }})
+    if: github.event_name == 'push'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -120,12 +127,13 @@ jobs:
   finalize:
     name: Publish Checksums, Signature & latest.json
     needs: package
+    if: ${{ always() && (needs.package.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.package.result == 'skipped')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
-      TAG: ${{ github.ref_name }}
+      TAG: ${{ inputs.tag || github.ref_name }}
       REPO: ${{ github.repository }}
 
     steps:
@@ -135,7 +143,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p out/assets
-          gh release download "$TAG" --repo "$REPO" --dir out/assets
+          gh release download "$TAG" --repo "$REPO" --dir out/assets --clobber
           rm -f out/assets/SHA256SUMS.txt out/assets/SHA256SUMS.txt.sig out/assets/latest.json
           (
             cd out/assets
@@ -163,15 +171,15 @@ jobs:
         if: env.HAS_SIGNING_KEY == 'true'
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build rivetline-cli signing tool (no secrets)
+      - name: Build wt-update-sign tool (no secrets)
         if: env.HAS_SIGNING_KEY == 'true'
         env:
           GH_TOKEN: ""
         run: |
           set -euo pipefail
           fresh="$(mktemp -d "$RUNNER_TEMP/update-key.XXXXXX")"
-          CARGO_TARGET_DIR="$fresh/target" cargo build --locked -p rivetline-cli
-          echo "RIVETLINE_CLI_BIN=$fresh/target/debug/rivetline-cli" >> "$GITHUB_ENV"
+          CARGO_TARGET_DIR="$fresh/target" cargo build --locked -p wt-updater --bin wt-update-sign
+          echo "UPDATE_SIGN_BIN=$fresh/target/debug/wt-update-sign" >> "$GITHUB_ENV"
 
       - name: Sign SHA256SUMS.txt (if UPDATE_SIGNING_KEY is configured)
         env:
@@ -183,8 +191,8 @@ jobs:
             echo "::warning::UPDATE_SIGNING_KEY is not set; publishing unsigned SHA256SUMS.txt (app will link to releases page instead of auto-installing)."
             exit 0
           fi
-          "$RIVETLINE_CLI_BIN" update-key sign out
-          "$RIVETLINE_CLI_BIN" update-key verify out
+          "$UPDATE_SIGN_BIN" sign out
+          "$UPDATE_SIGN_BIN" verify out
 
       - name: Build latest.json manifest
         run: |
