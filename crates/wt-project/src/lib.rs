@@ -60,7 +60,7 @@ impl Default for TankCamoPreviewParams {
 /// Active PBR brush configuration.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct BrushSettings {
-    /// Brush radius in UV space (0.002..=0.25).
+    /// Brush radius in UV space (0.00025..=0.25).
     pub radius_uv: f32,
     /// Edge hardness (0.0 = soft airbrush, 1.0 = crisp hard edge).
     pub hardness: f32,
@@ -824,8 +824,8 @@ impl TextureSlot {
                     let nrm = Vec3::from_array(*normal).normalize_or(Vec3::Y);
                     let r_axis = Vec3::from_array(*right).normalize_or(Vec3::X);
                     let u_axis = Vec3::from_array(*up).normalize_or(Vec3::Y);
-                    let sx = size_m[0].max(0.01);
-                    let sy = size_m[1].max(0.01);
+                    let sx = size_m[0].max(0.001);
+                    let sy = size_m[1].max(0.001);
                     let depth = (*depth_m).max(0.02);
                     let min_dot = angle_cutoff_deg.clamp(5.0, 90.0).to_radians().cos();
                     let angle_hi = (min_dot + 0.04).min(1.0);
@@ -1372,8 +1372,8 @@ impl TextureSlot {
                     let nrm = Vec3::from_array(*normal).normalize_or(Vec3::Y);
                     let r_axis = Vec3::from_array(*right).normalize_or(Vec3::X);
                     let u_axis = Vec3::from_array(*up).normalize_or(Vec3::Y);
-                    let sx = size_m[0].max(0.01);
-                    let sy = size_m[1].max(0.01);
+                    let sx = size_m[0].max(0.001);
+                    let sy = size_m[1].max(0.001);
                     let depth = (*depth_m).max(0.02);
                     let min_dot = angle_cutoff_deg.clamp(5.0, 90.0).to_radians().cos();
                     let angle_hi = (min_dot + 0.04).min(1.0);
@@ -1742,8 +1742,8 @@ impl TextureSlot {
             return None;
         };
 
-        let rx = (brush.radius_uv * w as f32).max(1.0);
-        let ry = (brush.radius_uv * h as f32).max(1.0);
+        let rx = (brush.radius_uv * w as f32).max(0.5);
+        let ry = (brush.radius_uv * h as f32).max(0.5);
         let cx = u * w as f32;
         let cy = v * h as f32;
         let x0 = ((cx - rx).floor().max(0.0)) as usize;
@@ -1832,8 +1832,8 @@ impl TextureSlot {
     ) -> Option<DirtyRect> {
         let dist = from.distance(to);
         let max_dim = self.width.max(self.height).max(64) as f32;
-        let r_px = (brush.radius_uv * max_dim).max(1.0);
-        let step_px = (r_px * 0.25).max(1.0);
+        let r_px = (brush.radius_uv * max_dim).max(0.5);
+        let step_px = (r_px * 0.25).max(0.5);
         let steps = ((dist * max_dim / step_px).ceil() as usize).clamp(1, 4096);
         let mut union: Option<DirtyRect> = None;
         for s in 0..=steps {
@@ -3121,7 +3121,7 @@ impl SkinProject {
         let (e_slot, p1, n1) = end_hit;
         let delta = p1 - p0;
         let len = delta.length().max(0.02);
-        let thick = thickness_m.clamp(0.015, 2.0);
+        let thick = thickness_m.clamp(0.002, 2.0);
         let mid = (p0 + p1) * 0.5;
         let avg_n = (n0 + n1).normalize_or(n0).normalize_or(Vec3::Y);
         let right = (delta - avg_n * delta.dot(avg_n)).normalize_or(delta.normalize_or(Vec3::X));
@@ -3129,20 +3129,19 @@ impl SkinProject {
         let normal = right.cross(up).normalize_or(avg_n);
 
         let total_len = len + thick;
-        let aspect = (total_len / thick).clamp(1.0, 24.0);
+        let aspect = (total_len / thick).clamp(1.0, 48.0);
         let line_w = 1024u32;
-        let line_h_px = ((line_w as f32 / aspect).round()).clamp(40.0, 320.0);
+        let thick_px = ((line_w as f32 / aspect).round()).clamp(24.0, 320.0);
         let img = render_line_rgba(
             line_w,
-            (line_h_px - 16.0).max(16.0),
+            thick_px,
             color,
             outline_color,
             outline_width_px,
             round_caps,
         )
         .ok()?;
-        let tex_h_ratio = img.height as f32 / img.width.max(1) as f32;
-        let display_h = (total_len * tex_h_ratio).max(thick);
+        let display_h = thick * (img.height as f32 / thick_px);
 
         let target_slots: Vec<usize> =
             if span_all_parts {
@@ -4598,6 +4597,37 @@ mod tests {
         assert!(
             slot.dirty_rect_since(init_rev).is_none(),
             "full recomposite clears dirty history"
+        );
+    }
+
+    #[test]
+    fn thin_3d_line_preserves_exact_requested_thickness() {
+        let mut proj = SkinProject::empty_preview();
+        let req_thick = 0.004f32;
+        let slots = proj
+            .project_line_3d(
+                (0, Vec3::new(-1.0, 0.5, 1.0), Vec3::Z),
+                (0, Vec3::new(1.0, 0.5, 1.0), Vec3::Z),
+                req_thick,
+                [220, 40, 30, 255],
+                [0, 0, 0, 0],
+                0.0,
+                true,
+                false,
+                false,
+            )
+            .expect("projected thin 3D line");
+        let slot = &proj.slots[slots[0]];
+        let layer = slot.layers.last().expect("line layer");
+        let SkinLayerKind::ProjectedDecal3D { size_m, image, .. } = &layer.kind else {
+            panic!("expected ProjectedDecal3D");
+        };
+        // Visible stroke height excludes the 8px top + 8px bottom transparent padding.
+        let stroke_frac = (image.height as f32 - 16.0) / image.height.max(1) as f32;
+        let visible_thick_m = size_m[1] * stroke_frac;
+        assert!(
+            (visible_thick_m - req_thick).abs() < 0.001,
+            "expected visible thickness ~{req_thick}m, got {visible_thick_m}m (size_m={size_m:?})"
         );
     }
 }

@@ -1133,9 +1133,9 @@ impl RivetlineApp {
                     std::mem::swap(&mut self.brush.color, &mut self.secondary_color);
                     self.status_line = "Swapped Primary & Secondary colors".into();
                 } else if i.key_pressed(egui::Key::OpenBracket) {
-                    self.brush.radius_uv = (self.brush.radius_uv * 0.82).clamp(0.002, 0.18);
+                    self.brush.radius_uv = (self.brush.radius_uv * 0.82).clamp(0.00025, 0.18);
                 } else if i.key_pressed(egui::Key::CloseBracket) {
-                    self.brush.radius_uv = (self.brush.radius_uv * 1.22).clamp(0.002, 0.18);
+                    self.brush.radius_uv = (self.brush.radius_uv * 1.22).clamp(0.00025, 0.18);
                 }
             }
         });
@@ -1535,9 +1535,10 @@ impl RivetlineApp {
                                             ui.add(
                                                 egui::Slider::new(
                                                     &mut self.brush.radius_uv,
-                                                    0.002..=0.18,
+                                                    0.00025..=0.18,
                                                 )
-                                                .max_decimals(3),
+                                                .logarithmic(true)
+                                                .max_decimals(4),
                                             );
                                             ui.end_row();
 
@@ -1583,13 +1584,46 @@ impl RivetlineApp {
                                             ui.checkbox(&mut self.line_round_caps, "Round Caps");
                                             ui.horizontal(|ui| {
                                                 ui.label("3D Width (m)");
-                                                ui.add(
-                                                    egui::Slider::new(
-                                                        &mut self.line_thickness_m,
-                                                        0.02..=0.80,
+                                                let w_changed = ui
+                                                    .add(
+                                                        egui::Slider::new(
+                                                            &mut self.line_thickness_m,
+                                                            0.002..=0.80,
+                                                        )
+                                                        .logarithmic(true)
+                                                        .max_decimals(3),
                                                     )
-                                                    .max_decimals(2),
-                                                );
+                                                    .changed();
+                                                if w_changed {
+                                                    let active_slot = self.project.active_slot;
+                                                    if let Some(active_layer) = self
+                                                        .project
+                                                        .slots
+                                                        .get(active_slot)
+                                                        .and_then(|s| s.active_layer)
+                                                        && let Some(slot) =
+                                                            self.project.slots.get_mut(active_slot)
+                                                        && let Some(layer) =
+                                                            slot.layers.get_mut(active_layer)
+                                                        && layer.name.starts_with("3D Line")
+                                                        && let SkinLayerKind::ProjectedDecal3D {
+                                                            size_m,
+                                                            image,
+                                                            ..
+                                                        } = &mut layer.kind
+                                                    {
+                                                        let h = image.height.max(17) as f32;
+                                                        let ratio = h / (h - 16.0);
+                                                        size_m[1] =
+                                                            self.line_thickness_m.clamp(0.002, 2.0)
+                                                                * ratio;
+                                                        slot.recomposite();
+                                                        self.project.sync_linked_decal_group(
+                                                            active_slot,
+                                                            active_layer,
+                                                        );
+                                                    }
+                                                }
                                             });
                                         }
                                         ui.label(
@@ -2898,18 +2932,26 @@ impl RivetlineApp {
                                                     ui.end_row();
                                                     ui.label("Scale W");
                                                     dirty |= ui
-                                                        .add(egui::Slider::new(
-                                                            &mut scale_uv[0],
-                                                            0.02..=1.5,
-                                                        ))
+                                                        .add(
+                                                            egui::Slider::new(
+                                                                &mut scale_uv[0],
+                                                                0.001..=1.5,
+                                                            )
+                                                            .logarithmic(true)
+                                                            .max_decimals(4),
+                                                        )
                                                         .changed();
                                                     ui.end_row();
                                                     ui.label("Scale H");
                                                     dirty |= ui
-                                                        .add(egui::Slider::new(
-                                                            &mut scale_uv[1],
-                                                            0.02..=1.5,
-                                                        ))
+                                                        .add(
+                                                            egui::Slider::new(
+                                                                &mut scale_uv[1],
+                                                                0.001..=1.5,
+                                                            )
+                                                            .logarithmic(true)
+                                                            .max_decimals(4),
+                                                        )
                                                         .changed();
                                                     ui.end_row();
                                                     ui.label("Rotation °");
@@ -2945,18 +2987,26 @@ impl RivetlineApp {
                                                 .show(ui, |ui| {
                                                     ui.label("Size W");
                                                     ch |= ui
-                                                        .add(egui::Slider::new(
-                                                            &mut size_m[0],
-                                                            0.05..=6.0,
-                                                        ))
+                                                        .add(
+                                                            egui::Slider::new(
+                                                                &mut size_m[0],
+                                                                0.002..=6.0,
+                                                            )
+                                                            .logarithmic(true)
+                                                            .max_decimals(3),
+                                                        )
                                                         .changed();
                                                     ui.end_row();
                                                     ui.label("Size H");
                                                     ch |= ui
-                                                        .add(egui::Slider::new(
-                                                            &mut size_m[1],
-                                                            0.05..=6.0,
-                                                        ))
+                                                        .add(
+                                                            egui::Slider::new(
+                                                                &mut size_m[1],
+                                                                0.002..=6.0,
+                                                            )
+                                                            .logarithmic(true)
+                                                            .max_decimals(3),
+                                                        )
                                                         .changed();
                                                     ui.end_row();
                                                     ui.label("Depth");
@@ -3832,19 +3882,19 @@ impl RivetlineApp {
                                         if shift_held {
                                             let sx = (rel.dot(drag.axis_r_screen).abs()
                                                 / drag.start_axis_u)
-                                                .clamp(0.1, 10.0);
+                                                .clamp(0.01, 10.0);
                                             let sy = (rel.dot(drag.axis_u_screen).abs()
                                                 / drag.start_axis_v)
-                                                .clamp(0.1, 10.0);
-                                            size_m[0] = (drag.start_size[0] * sx).clamp(0.04, 24.0);
-                                            size_m[1] = (drag.start_size[1] * sy).clamp(0.04, 24.0);
+                                                .clamp(0.01, 10.0);
+                                            size_m[0] = (drag.start_size[0] * sx).clamp(0.002, 24.0);
+                                            size_m[1] = (drag.start_size[1] * sy).clamp(0.002, 24.0);
                                         } else {
                                             let scale = (rel.length() / drag.start_dist)
-                                                .clamp(0.08, 12.0);
+                                                .clamp(0.01, 12.0);
                                             size_m[0] =
-                                                (drag.start_size[0] * scale).clamp(0.04, 24.0);
+                                                (drag.start_size[0] * scale).clamp(0.002, 24.0);
                                             size_m[1] =
-                                                (drag.start_size[1] * scale).clamp(0.04, 24.0);
+                                                (drag.start_size[1] * scale).clamp(0.002, 24.0);
                                         }
                                         changed = true;
                                     }
@@ -3862,13 +3912,13 @@ impl RivetlineApp {
                                         if edge_idx == 1 || edge_idx == 3 {
                                             let sx = (rel.dot(drag.axis_r_screen).abs()
                                                 / drag.start_axis_u)
-                                                .clamp(0.1, 10.0);
-                                            size_m[0] = (drag.start_size[0] * sx).clamp(0.04, 24.0);
+                                                .clamp(0.01, 10.0);
+                                            size_m[0] = (drag.start_size[0] * sx).clamp(0.002, 24.0);
                                         } else {
                                             let sy = (rel.dot(drag.axis_u_screen).abs()
                                                 / drag.start_axis_v)
-                                                .clamp(0.1, 10.0);
-                                            size_m[1] = (drag.start_size[1] * sy).clamp(0.04, 24.0);
+                                                .clamp(0.01, 10.0);
+                                            size_m[1] = (drag.start_size[1] * sy).clamp(0.002, 24.0);
                                         }
                                         changed = true;
                                     }
@@ -4525,21 +4575,21 @@ impl RivetlineApp {
                                                 if shift_held {
                                                     let sx = (rel.dot(drag.axis_r_screen).abs()
                                                         / drag.start_axis_u)
-                                                        .clamp(0.1, 8.0);
+                                                        .clamp(0.01, 8.0);
                                                     let sy = (rel.dot(drag.axis_u_screen).abs()
                                                         / drag.start_axis_v)
-                                                        .clamp(0.1, 8.0);
+                                                        .clamp(0.01, 8.0);
                                                     scale_uv[0] =
-                                                        (drag.start_size[0] * sx).clamp(0.02, 2.0);
+                                                        (drag.start_size[0] * sx).clamp(0.001, 2.0);
                                                     scale_uv[1] =
-                                                        (drag.start_size[1] * sy).clamp(0.02, 2.0);
+                                                        (drag.start_size[1] * sy).clamp(0.001, 2.0);
                                                 } else {
                                                     let sc = (rel.length() / drag.start_dist)
-                                                        .clamp(0.1, 8.0);
+                                                        .clamp(0.01, 8.0);
                                                     scale_uv[0] =
-                                                        (drag.start_size[0] * sc).clamp(0.02, 2.0);
+                                                        (drag.start_size[0] * sc).clamp(0.001, 2.0);
                                                     scale_uv[1] =
-                                                        (drag.start_size[1] * sc).clamp(0.02, 2.0);
+                                                        (drag.start_size[1] * sc).clamp(0.001, 2.0);
                                                 }
                                                 changed = true;
                                             }
@@ -4557,15 +4607,15 @@ impl RivetlineApp {
                                                 if edge_idx == 1 || edge_idx == 3 {
                                                     let sx = (rel.dot(drag.axis_r_screen).abs()
                                                         / drag.start_axis_u)
-                                                        .clamp(0.1, 8.0);
+                                                        .clamp(0.01, 8.0);
                                                     scale_uv[0] =
-                                                        (drag.start_size[0] * sx).clamp(0.02, 2.0);
+                                                        (drag.start_size[0] * sx).clamp(0.001, 2.0);
                                                 } else {
                                                     let sy = (rel.dot(drag.axis_u_screen).abs()
                                                         / drag.start_axis_v)
-                                                        .clamp(0.1, 8.0);
+                                                        .clamp(0.01, 8.0);
                                                     scale_uv[1] =
-                                                        (drag.start_size[1] * sy).clamp(0.02, 2.0);
+                                                        (drag.start_size[1] * sy).clamp(0.001, 2.0);
                                                 }
                                                 changed = true;
                                             }
@@ -4804,8 +4854,8 @@ impl RivetlineApp {
                                                 self.status_line = "Drew straight 2D line".into();
                                             }
                                             ActiveTool::Shape => {
-                                                let w = (end_uv.x - start_uv.x).abs().max(0.05);
-                                                let h = (end_uv.y - start_uv.y).abs().max(0.05);
+                                                let w = (end_uv.x - start_uv.x).abs().max(0.002);
+                                                let h = (end_uv.y - start_uv.y).abs().max(0.002);
                                                 let cx = (start_uv.x + end_uv.x) * 0.5;
                                                 let cy = (start_uv.y + end_uv.y) * 0.5;
                                                 let spec = shape_spec.unwrap();
@@ -4858,7 +4908,7 @@ impl RivetlineApp {
                             match self.active_tool {
                                 ActiveTool::Line => {
                                     let w_px = (self.brush.radius_uv * img_rect.width() * 2.0)
-                                        .max(1.5);
+                                        .max(1.0);
                                     p2d.line_segment(
                                         [p0, p1],
                                         egui::Stroke::new(w_px, preview_col),
@@ -4927,7 +4977,7 @@ impl RivetlineApp {
                             && let Some(ptr) = pane_resp.hover_pos()
                             && img_rect.contains(ptr)
                         {
-                            let r_px = (self.brush.radius_uv * img_rect.width()).max(2.0);
+                            let r_px = (self.brush.radius_uv * img_rect.width()).max(1.0);
                             p2d.circle_stroke(
                                 ptr,
                                 r_px,
