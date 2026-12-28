@@ -3,6 +3,7 @@
 #endif
 
 [Setup]
+AppId={{8E9B3F54-4C7D-4A2E-9F11-6C5B2D90A4E1}
 AppName=Rivetline
 AppVersion={#AppVersion}
 AppPublisher=Rivetline
