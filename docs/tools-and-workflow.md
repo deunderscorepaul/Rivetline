@@ -14,9 +14,48 @@ Rivetline combines a synchronized `wgpu` 3D PBR viewport with a 2D UV canvas, a 
 | **Fill** | `G` | Paint Bucket flood fill with configurable tolerance (`0–100%`). |
 | **Pick** | `K` | Color picker / eyedropper from the 3D mesh or 2D UV sheet. |
 | **Line** | `O` | Straight lines and racing stripes (click-to-click on 3D or drag rubber-band on 2D UV). |
-| **Shape** | `S` | Filled or outlined rectangles and ellipses on the 2D UV canvas. |
+| **Shape** | `S` | Vector shapes (Rectangle, Rounded Rect, Ellipse, Arrow, etc.) with `Solid`, `Image`, `Camo`, or `None` fill modes and live inspector editing. |
 | **Decal** | `D` | Load PNG/WEBP/TGA/JPG images and stamp in 2D UV space or project in true **3D frustum space** across UV seams. |
 | **Text** | `T` | Built-in **Vector Text Tool** (`skrifa` + `tiny-skia`) for razor-sharp outlined markings and stencils in 2D or 3D. |
+
+---
+
+## `2D Pixel` Editor View (Pixel-by-Pixel Painting & Mirroring)
+
+Switch between **`3D`**, **`Split`**, and **`2D Pixel`** from the top bar right-hand view switcher:
+
+![Rivetline 2D Pixel Editor View](screenshots/pixel-editor-2d.png)
+
+- **Crisp 1:1 native-texel rendering:** `ensure_2d_pixel_crop_texture` uploads the visible texel sub-rect with **`NEAREST`** filtering (zero blur) and supports zooming up to **64×** around the pointer with scroll wheel (Middle-drag or `Space`+drag pans).
+- **Automatic pixel grid:** Draws a crisp 1px overlay grid whenever zoomed in to ≥ 6 points per texel (toggle with **`Grid`**).
+- **Exact Bresenham pixel tools:** With **`Pixel Snap`** enabled, **`Brush`** (`B`), **`Erase`** (`E`), and **`Line`** (`O`) stamp hard-edged integer pixels (`1–512 px`) with zero anti-aliasing bleed. Use the left-panel **`Size (px)`** slider, toolbar **`Px:`** input / quick pills (`1`, `4`, `16`, `64`, `128`), or **`[` / `]`** hotkeys to resize.
+- **Live mirroring (`Mirror:` selector):**
+  - **`Off`** — draw only on the active pixel.
+  - **`3D Vehicle`** — maps your 2D pixel through the active slot's baked world-space position/normal cache to the **opposite side of the 3D vehicle**, even when left/right wings or hull sides live on completely separate UV islands (supports cross-slot undo!).
+  - **`UV H`** / **`UV V`** — classic horizontal/vertical canvas mirror with a dashed cyan symmetry guide line.
+- **Live cursor feedback:** Shows a crisp white pixel-aligned brush box plus a **cyan mirrored cursor box** when mirroring lands on the same slot, alongside live `(x, y) · W×H · Zoom%` coordinates and a **`Fit`** reset button.
+
+---
+
+## Aircraft Battle-Damage Skin Textures (`_c_dmg` / `_n_dmg`)
+
+In War Thunder, aircraft custom skins use `*_c_dmg` and `*_n_dmg` textures when a wing or fuselage panel takes battle damage. Open the **`Aircraft Damage (_c_dmg / _n_dmg)`** card in the right sidebar (or click the **`Damaged`** pill in the top bar):
+
+- **Factory `_dmg` mask transfer:** When a skin folder includes factory `*_c_dmg` / `*_n_dmg` files, Rivetline diffs them against the factory base and transfers bullet-hole cutouts, scorch darkening, bare-metal tears, and dent normals straight onto your custom painted skin.
+- **Procedural damage synthesis:** When no factory `_dmg` exists, Rivetline deterministically generates multi-caliber bullet holes and shrapnel clusters with jagged transparent cutouts (`alpha = 0`), torn bare-aluminum rims, radial bent-metal tangent normals, and carbon-scorch halos.
+- **Controls:** `Auto-Generate _c_dmg / _n_dmg on Export`, **`Intact` / `Damaged`** toggle (punches transparent cutouts in 3D and shows a dark checkerboard in 2D), `Intensity`, `Scorch`, `Hole Density`, and `Seed` + **`Randomize`**.
+- **Automatic `.blk` wiring:** On export, Rivetline writes both `*_c_dmg.<ext>` and `*_n_dmg.<ext>` and appends any missing `replace_tex` entries to every variant `.blk`.
+
+---
+
+## External Editor Live File-Watch Round-Trip
+
+Bridge Rivetline with Photoshop, GIMP, Krita, or Paint.NET from the **`External Editor (Live Watch)`** card below **Layer Stack** (or **`File → Watch External Texture (Live)...`**):
+
+- **`Edit Slot in Editor`** — exports the active slot to a temporary PNG, opens it in your OS default editor, and auto-reloads every save onto a named `"External Edit (Live)"` Paint layer.
+- **`Edit Active Decal`** — exports the selected `Decal` / `ProjectedDecal3D` image and swaps it live in place on every save (preserving height and matching the new aspect ratio).
+- **`Watch File...`** — live-watches any existing `PNG`, `TGA`, or `DDS` on disk.
+- Uses cross-platform polling with debounce so atomic temp-file-rename saves never drop watches; every reload pushes an undo snapshot and updates both 3D/2D viewports (plus aircraft `_dmg` previews when active).
 
 ---
 
@@ -83,7 +122,7 @@ Click **Bake Mesh Maps** (auto-bakes at `1024×1024` if missing) to generate Amb
 | `O` / `S` | Line / Shape tool |
 | `D` / `T` | Decal Stamp / Vector Text tool |
 | `X` | Swap Primary & Secondary colors |
-| `[` / `]` | Decrease / Increase brush size |
+| `[` / `]` | Decrease / Increase brush size (`px` in `2D Pixel` mode, `radius_uv` otherwise) |
 | `Space` (hold) | Temporary Orbit (3D) / Pan (2D) |
 | `F` | Frame camera to active mesh & reset 2D UV view |
 | `Cmd/Ctrl + Z` / `Shift + Z` | Undo / Redo |

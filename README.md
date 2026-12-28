@@ -7,7 +7,7 @@
 > [!NOTE]
 > **Early Access / Active Development (AI-Assisted Project)**
 >
-> Rivetline works end-to-end with real extracted War Thunder 3D aircraft and tank models (`.wtveh`), 4K DDS/TGA skins, built-in vector text, aircraft battle-damage texture generation (`_c_dmg` / `_n_dmg`), and MCP automation. It is still under active development—always back up your `UserSkins/` folder before overwriting existing skins.
+> Rivetline works end-to-end with real extracted War Thunder 3D aircraft and tank models (`.wtveh`), 4K DDS/TGA skins, built-in vector text, a Paint.NET-style `2D Pixel` Editor with live mirroring, aircraft battle-damage texture generation (`_c_dmg` / `_n_dmg`), external editor live file-watch round-trip, and MCP automation. It is still under active development—always back up your `UserSkins/` folder before overwriting existing skins.
 
 [![CI](https://github.com/deunderscorepaul/Rivetline/actions/workflows/ci.yml/badge.svg)](https://github.com/deunderscorepaul/Rivetline/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
@@ -28,9 +28,9 @@ Built by composing the open-source **Craft App Suite** ([`storytold/texturecraft
 | :---: | :---: |
 | ![Saab JA 37DI with Vector Text Tool](docs/screenshots/aircraft-ja37di-text-tool.png) | ![PzKpfw VIII Maus in Rivetline](docs/screenshots/tank-maus-pbr.png) |
 
-| PBR Roughness Channel Inspector (Hotkey `4`) |
-| :---: |
-| ![Saab JA 37DI Roughness Channel Inspector](docs/screenshots/aircraft-ja37di-roughness.png) |
+| Paint.NET-Style `2D Pixel` Editor (1:1 Grid & Mirroring) | PBR Roughness Channel Inspector (Hotkey `4`) |
+| :---: | :---: |
+| ![Rivetline 2D Pixel Editor View](docs/screenshots/pixel-editor-2d.png) | ![Saab JA 37DI Roughness Channel Inspector](docs/screenshots/aircraft-ja37di-roughness.png) |
 
 ---
 
@@ -62,6 +62,14 @@ Built by composing the open-source **Craft App Suite** ([`storytold/texturecraft
 - **9-Tool Studio Palette, Procedural Camos & Smart Weathering:**
   - `Orbit`, `Brush`, `Erase`, `Fill`, `Pick`, `Line`, `Shape`, `Decal`, and `Text` with Primary/Secondary colors, `X = 0` mirror symmetry, layer blend modes, and **RNM factory rivet preservation**.
   - Parallel **Mesh Map Baker** (AO, Curvature, World Height, Up-Normal) powering *Bare-Metal Edge Chipping*, *Crevice Grime (AO)*, *Lower-Hull Mud & Dust*, *Top Dust / Frost*, and **Tri-Planar 3D Camouflage**.
+- **Paint.NET-Style `2D Pixel` Editor View (`3D` | `Split` | `2D Pixel`):**
+  - Full-canvas 1:1 `NEAREST`-filtered pixel editor with up to **64× zoom**, automatic **1px pixel grid**, integer **`1–512 px`** Bresenham brush/eraser/line (`[`/`]` hotkeys + left-sidebar `Size (px)` slider), and live `(x, y)` coordinates.
+  - **Live mirroring** across the vehicle (**`3D Vehicle`** world-space raycast mirror across separate UV islands) or canvas (**`UV H`** / **`UV V`**) with a cyan mirrored cursor box.
+- **Aircraft Battle-Damage Skin Textures (`_c_dmg` / `_n_dmg`):**
+  - Auto-generates damaged albedo & packed normal maps on export and auto-wires `.blk` `replace_tex` entries using **factory `_dmg` mask transfer** or **procedural bullet holes, bare-aluminum torn rims, bent normals & scorch halos**.
+  - Toggle **`Intact` / `Damaged`** live in both 3D (transparent cutouts via alpha discard) and 2D (checkerboard behind cutouts).
+- **External Editor Live File-Watch Round-Trip:**
+  - Click **`Edit Slot in Editor`**, **`Edit Active Decal`**, or **`Watch File...`** to edit textures in Photoshop, GIMP, Krita, or Paint.NET and watch changes reload live onto the 3D viewport on every save (cross-platform polling with debounce).
 - **AI Agent Ready (25 MCP Tools):**
   - Ships a headless JSON-RPC 2.0 MCP server (`rivetline-cli mcp`) with **25 tools** including `mesh_raycast`, `text_project_3d`, `text_stamp_uv`, `decal_project_3d`, `weathering_add_smart`, `slot_render_preview_png`, and `export_userskins`. See [docs/mcp.md](docs/mcp.md) and [.mcp.json](.mcp.json).
 - **Cross-Machine Mac + Windows Workflow (`.wtveh`, `.glb`, `.gltf`, `.obj`):**
@@ -75,7 +83,12 @@ Built by composing the open-source **Craft App Suite** ([`storytold/texturecraft
 
 ## Quickstart
 
-### 1. Clone & Build
+### Prebuilt Installers (Recommended)
+Download the latest release from **[GitHub Releases](https://github.com/deunderscorepaul/Rivetline/releases/latest)**:
+- **Windows (`x86_64`):** `Rivetline-v*-windows-x86_64-setup.exe` (Inno Setup installer) or `rivetline-v*-windows-x86_64.zip` (portable)
+- **macOS (`arm64`):** `Rivetline-v*-macos-arm64.dmg` (drag-to-Applications installer) or `rivetline-v*-macos-arm64.tar.gz` (portable)
+
+### 1. Clone & Build from Source
 ```bash
 git clone https://github.com/deunderscorepaul/Rivetline.git
 cd Rivetline

@@ -282,8 +282,8 @@ impl Mirror2DMode {
         match self {
             Self::Off => "Off",
             Self::Vehicle3D => "3D Vehicle",
-            Self::UvHorizontal => "UV ↔",
-            Self::UvVertical => "UV ↕",
+            Self::UvHorizontal => "UV H",
+            Self::UvVertical => "UV V",
         }
     }
 }
@@ -321,6 +321,8 @@ struct StartupOptions {
     camera_pitch_deg: Option<f32>,
     camera_zoom: Option<f32>,
     view_mode: Option<ViewMode>,
+    workspace_view: Option<WorkspaceView>,
+    uv_zoom: Option<f32>,
     tool: Option<ActiveTool>,
     skin_dir: Option<PathBuf>,
     vehicle_path: Option<PathBuf>,
@@ -333,6 +335,8 @@ struct SingleShotCaptureState {
     camera_pitch_deg: Option<f32>,
     camera_zoom: Option<f32>,
     view_mode: Option<ViewMode>,
+    workspace_view: Option<WorkspaceView>,
+    uv_zoom: Option<f32>,
     tool: Option<ActiveTool>,
     configured: bool,
     frames_after_load: u32,
@@ -492,6 +496,8 @@ impl RivetlineApp {
             camera_pitch_deg: startup.camera_pitch_deg,
             camera_zoom: startup.camera_zoom,
             view_mode: startup.view_mode,
+            workspace_view: startup.workspace_view,
+            uv_zoom: startup.uv_zoom,
             tool: startup.tool,
             configured: false,
             frames_after_load: 0,
@@ -6467,6 +6473,17 @@ impl RivetlineApp {
                     self.uv_preview_cache = None;
                     self.pixel_crop_cache = None;
                 }
+                if let Some(wv) = cap.workspace_view {
+                    self.workspace_view = wv;
+                    self.pixel_crop_cache = None;
+                    if wv == WorkspaceView::Pixel2D && self.mirror_2d == Mirror2DMode::Vehicle3D {
+                        self.project
+                            .ensure_slot_baked_maps(self.project.active_slot);
+                    }
+                }
+                if let Some(z) = cap.uv_zoom {
+                    self.uv_zoom = z.clamp(0.25, 64.0);
+                }
                 if let Some(tool) = cap.tool {
                     self.active_tool = tool;
                 }
@@ -6795,6 +6812,8 @@ fn main() -> eframe::Result<()> {
         camera_pitch_deg: None,
         camera_zoom: None,
         view_mode: None,
+        workspace_view: None,
+        uv_zoom: None,
         tool: None,
         skin_dir: None,
         vehicle_path: None,
@@ -6835,6 +6854,19 @@ fn main() -> eframe::Result<()> {
                 "uv" => Some(ViewMode::UvChecker),
                 _ => None,
             };
+        } else if arg == "--workspace-view"
+            && let Some(val) = args.next()
+        {
+            startup.workspace_view = match val.to_ascii_lowercase().as_str() {
+                "3d" | "view3d" => Some(WorkspaceView::View3D),
+                "split" => Some(WorkspaceView::Split),
+                "pixel2d" | "pixel" | "2d" => Some(WorkspaceView::Pixel2D),
+                _ => None,
+            };
+        } else if arg == "--uv-zoom"
+            && let Some(val) = args.next()
+        {
+            startup.uv_zoom = val.parse::<f32>().ok();
         } else if arg == "--tool"
             && let Some(val) = args.next()
         {

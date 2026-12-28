@@ -14,6 +14,19 @@ This guide walks you through building **Rivetline**, extracting 3D vehicle model
 
 ---
 
+## Download Prebuilt Installers (Recommended)
+
+Grab the latest build from **[GitHub Releases](https://github.com/deunderscorepaul/Rivetline/releases/latest)** — each release ships both native installers and portable archives:
+
+- **Windows (`x86_64`):**
+  - `Rivetline-v*-windows-x86_64-setup.exe` — Inno Setup 6 installer with Start Menu/Desktop shortcut, icon, uninstaller, and clean in-place upgrades
+  - `rivetline-v*-windows-x86_64.zip` — portable archive
+- **macOS (`arm64`):**
+  - `Rivetline-v*-macos-arm64.dmg` — drag-to-Applications disk image containing `Rivetline.app` (`rivetline` + `rivetline-cli`)
+  - `rivetline-v*-macos-arm64.tar.gz` — portable archive
+
+---
+
 ## Building from Source
 
 ```bash
@@ -54,9 +67,10 @@ For automated previews and documentation, `rivetline` also supports capturing a 
   --vehicle /path/to/vehicle.wtveh \
   --capture-screenshot ./shot.png \
   --camera-yaw 40 --camera-pitch 28 --camera-zoom 0.25 \
-  --view-mode pbr --tool orbit
+  --view-mode pbr --workspace-view split --uv-zoom 1.0 --tool orbit
 ```
 Supported `--view-mode` values: `pbr`, `albedo`, `mask`, `rough`, `metal`, `normals`, `uv`.  
+Supported `--workspace-view` values: `3d`, `split`, `pixel2d`.  
 Supported `--tool` values: `orbit`, `brush`, `erase`, `fill`, `pick`, `line`, `shape`, `decal`, `text`.
 
 ---

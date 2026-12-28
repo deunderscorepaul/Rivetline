@@ -24,6 +24,12 @@ When `alpha = 0` on a tank `_c.dds`, War Thunder displays **your custom RGB pixe
 ### Factory Rivet & Panel-Line Preservation
 When repainting or applying decals, Rivetline preserves the stock `_n` normal map detail using **Reoriented Normal Mapping (RNM)** so factory rivets, weld seams, and panel lines remain visible underneath your finish.
 
+### Aircraft Battle-Damage Textures (`_c_dmg` / `_n_dmg`)
+Aircraft custom skins in War Thunder reference separate `*_c_dmg` and `*_n_dmg` textures shown when a wing or fuselage section is damaged in battle. Rivetline:
+- Merges `*_c_dmg` / `*_n_dmg` `.blk` entries into their parent `AlbedoColor` slot using `mapping_pair_stem` instead of creating orphan slots.
+- Supports **factory mask transfer** (diffing factory `_c_dmg` / `_n_dmg` against base maps to apply cutouts, scorch, bare-metal edges, and dent normals onto custom paint) and **procedural damage synthesis** when no factory `_dmg` is present.
+- Auto-exports both `*_c_dmg.<ext>` and `*_n_dmg.<ext>` and appends missing `replace_tex` entries to every variant `.blk` when enabled.
+
 ---
 
 ## Multi-Variant `.blk` Files
