@@ -1537,9 +1537,21 @@ impl RivetlineApp {
                     std::mem::swap(&mut self.brush.color, &mut self.secondary_color);
                     self.status_line = "Swapped Primary & Secondary colors".into();
                 } else if i.key_pressed(egui::Key::OpenBracket) {
-                    self.brush.radius_uv = (self.brush.radius_uv * 0.82).clamp(0.00025, 0.18);
+                    if self.workspace_view == WorkspaceView::Pixel2D && self.pixel_snap {
+                        let cur = self.pixel_brush_size_px as f32;
+                        let next = (cur * 0.80).floor().min(cur - 1.0);
+                        self.pixel_brush_size_px = (next as i32).clamp(1, 512) as u32;
+                    } else {
+                        self.brush.radius_uv = (self.brush.radius_uv * 0.82).clamp(0.00025, 0.50);
+                    }
                 } else if i.key_pressed(egui::Key::CloseBracket) {
-                    self.brush.radius_uv = (self.brush.radius_uv * 1.22).clamp(0.00025, 0.18);
+                    if self.workspace_view == WorkspaceView::Pixel2D && self.pixel_snap {
+                        let cur = self.pixel_brush_size_px as f32;
+                        let next = (cur * 1.25).ceil().max(cur + 1.0);
+                        self.pixel_brush_size_px = (next as i32).clamp(1, 512) as u32;
+                    } else {
+                        self.brush.radius_uv = (self.brush.radius_uv * 1.22).clamp(0.00025, 0.50);
+                    }
                 }
             }
         });
@@ -2010,7 +2022,7 @@ impl RivetlineApp {
                                             ui.add(
                                                 egui::Slider::new(
                                                     &mut self.brush.radius_uv,
-                                                    0.00025..=0.18,
+                                                    0.00025..=0.50,
                                                 )
                                                 .logarithmic(true)
                                                 .max_decimals(4),
@@ -6085,7 +6097,7 @@ impl RivetlineApp {
                                     ActiveTool::Brush | ActiveTool::Eraser | ActiveTool::Line
                                 )
                             {
-                                let sz = self.pixel_brush_size_px.clamp(1, 64) as i32;
+                                let sz = self.pixel_brush_size_px.clamp(1, 512) as i32;
                                 let (bx0, bx1, by0, by1) = if sz == 1 {
                                     (hpx, hpx + 1, hpy, hpy + 1)
                                 } else if sz == 2 {
@@ -6234,11 +6246,11 @@ impl RivetlineApp {
                                 );
                                 ui.add(
                                     egui::DragValue::new(&mut self.pixel_brush_size_px)
-                                        .range(1..=64)
-                                        .speed(0.25)
+                                        .range(1..=512)
+                                        .speed(1.0)
                                         .suffix("px"),
                                 );
-                                for sz in [1u32, 2, 4, 8] {
+                                for sz in [1u32, 4, 16, 64, 128] {
                                     if theme::pill_toggle(
                                         ui,
                                         self.pixel_brush_size_px == sz,

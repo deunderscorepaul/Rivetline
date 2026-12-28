@@ -1900,7 +1900,7 @@ impl TextureSlot {
             return None;
         };
 
-        let sz = size_px.clamp(1, 64) as i32;
+        let sz = size_px.clamp(1, 512) as i32;
         let (x_min, x_max, y_min, y_max) = if sz == 1 {
             (cx, cx, cy, cy)
         } else if sz == 2 {
