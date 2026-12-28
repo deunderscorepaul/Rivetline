@@ -77,6 +77,8 @@ pub struct SlotUpload {
     pub revision: u64,
     pub mr_revision: u64,
     pub normal_revision: u64,
+    pub damaged: bool,
+    pub damage_revision: u64,
     pub width: u32,
     pub height: u32,
     /// When `Some([x0, y0, x1, y1])`, `albedo_rgba` / `mr_rgba` contain tightly packed sub-rect pixels.
@@ -91,6 +93,8 @@ struct SlotRevState {
     rev: u64,
     mr_rev: u64,
     normal_rev: u64,
+    damaged: bool,
+    damage_rev: u64,
     width: u32,
     height: u32,
 }
@@ -123,6 +127,7 @@ pub struct ViewportCallback {
     pub light_yaw_rad: f32,
     pub exposure: f32,
     pub show_symmetry_guide: bool,
+    pub preview_damaged: bool,
     pub camo_swatch_slot: Option<usize>,
     pub mesh_upload: Option<MeshUpload>,
     pub slot_uploads: Vec<SlotUpload>,
@@ -178,13 +183,47 @@ impl ViewportSyncState {
 
         let mut slot_uploads = Vec::new();
         for (idx, slot) in project.slots.iter().enumerate() {
+            let use_damaged = project.preview_damaged
+                && slot.damage_settings.enabled
+                && slot.damage_preview.is_some();
             let prev = uploaded_slot_revs.get(&idx).copied();
-            if prev.is_some_and(|p| {
-                p.rev == slot.revision && p.width == slot.width && p.height == slot.height
-            }) {
+            if use_damaged {
+                if prev.is_some_and(|p| {
+                    p.damaged
+                        && p.damage_rev == slot.damage_revision
+                        && p.width == slot.width
+                        && p.height == slot.height
+                }) {
+                    continue;
+                }
+                let dmg = slot.damage_preview.as_ref().expect("checked above");
+                slot_uploads.push(SlotUpload {
+                    slot_index: idx,
+                    revision: slot.revision,
+                    mr_revision: slot.mr_revision,
+                    normal_revision: slot.normal_revision,
+                    damaged: true,
+                    damage_revision: slot.damage_revision,
+                    width: slot.width,
+                    height: slot.height,
+                    partial_rect: None,
+                    albedo_rgba: Some(Arc::new(dmg.albedo_rgba.clone())),
+                    mr_rgba: Some(Arc::new(dmg.mr_rgba.clone())),
+                    normal_gl_rgba: Some(Arc::new(dmg.normal_gl_rgba.clone())),
+                });
                 continue;
             }
-            let same_dims = prev.is_some_and(|p| p.width == slot.width && p.height == slot.height);
+
+            let switched_from_damaged = prev.is_some_and(|p| p.damaged);
+            if !switched_from_damaged
+                && prev.is_some_and(|p| {
+                    p.rev == slot.revision && p.width == slot.width && p.height == slot.height
+                })
+            {
+                continue;
+            }
+            let same_dims = !switched_from_damaged
+                && prev.is_some_and(|p| p.width == slot.width && p.height == slot.height);
             let partial_rect = if same_dims
                 && let Some(p) = prev
                 && let Some(dirty) = slot.dirty_rect_since(p.rev)
@@ -228,6 +267,8 @@ impl ViewportSyncState {
                     revision: slot.revision,
                     mr_revision: slot.mr_revision,
                     normal_revision: slot.normal_revision,
+                    damaged: false,
+                    damage_revision: slot.damage_revision,
                     width: slot.width,
                     height: slot.height,
                     partial_rect: Some(rect),
@@ -241,6 +282,8 @@ impl ViewportSyncState {
                     revision: slot.revision,
                     mr_revision: slot.mr_revision,
                     normal_revision: slot.normal_revision,
+                    damaged: false,
+                    damage_revision: slot.damage_revision,
                     width: slot.width,
                     height: slot.height,
                     partial_rect: None,
@@ -262,6 +305,7 @@ impl ViewportSyncState {
             light_yaw_rad,
             exposure,
             show_symmetry_guide,
+            preview_damaged: project.preview_damaged,
             camo_swatch_slot: project.camo_swatch_slot,
             mesh_upload,
             slot_uploads,
@@ -1077,6 +1121,8 @@ impl CallbackTrait for ViewportCallback {
                         rev: up.revision,
                         mr_rev: up.mr_revision,
                         normal_rev: up.normal_revision,
+                        damaged: up.damaged,
+                        damage_rev: up.damage_revision,
                         width: up.width,
                         height: up.height,
                     },
@@ -1087,7 +1133,12 @@ impl CallbackTrait for ViewportCallback {
         // 3. Update frame uniforms
         let uniforms = FrameUniforms {
             view_proj: self.view_proj.to_cols_array_2d(),
-            camera_pos: [self.camera_pos.x, self.camera_pos.y, self.camera_pos.z, 1.0],
+            camera_pos: [
+                self.camera_pos.x,
+                self.camera_pos.y,
+                self.camera_pos.z,
+                if self.preview_damaged { 1.0 } else { 0.0 },
+            ],
             camo_params: [
                 self.camo_preview.scale,
                 self.camo_preview.rotation_deg.to_radians(),

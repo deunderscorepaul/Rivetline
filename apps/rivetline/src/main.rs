@@ -382,7 +382,7 @@ struct RivetlineApp {
     /// Last `UserSkins` folder exported to (enables one-click `Cmd/Ctrl+E` quick re-export).
     last_export_dir: Option<PathBuf>,
     /// Cached egui 2D preview texture for the active slot `(slot_idx, revision, view_mode, handle)`.
-    uv_preview_cache: Option<(usize, u64, ViewMode, egui::TextureHandle)>,
+    uv_preview_cache: Option<(usize, u64, ViewMode, bool, u64, egui::TextureHandle)>,
     /// Text inputs for adding a new sibling `.blk` variant.
     new_variant_id: String,
     new_variant_old_prefix: String,
@@ -937,6 +937,7 @@ impl RivetlineApp {
     }
 
     fn ensure_2d_uv_texture(&mut self, ctx: &egui::Context) -> Option<(egui::TextureId, [u32; 2])> {
+        self.project.refresh_active_damage_previews();
         let slot_idx = self.project.active_slot;
         let slot = self.project.slots.get(slot_idx)?;
         let sw = slot.width as usize;
@@ -946,41 +947,68 @@ impl RivetlineApp {
         let pw = ((slot.width as f32 / scale).round() as usize).max(1);
         let ph = ((slot.height as f32 / scale).round() as usize).max(1);
 
+        let use_damaged = self.project.preview_damaged
+            && slot.damage_settings.enabled
+            && slot.damage_preview.is_some();
+        let dmg_rev = if use_damaged { slot.damage_revision } else { 0 };
+        let (albedo_buf, mr_buf, nrm_buf) =
+            if use_damaged && let Some(ref dmg) = slot.damage_preview {
+                (&dmg.albedo_rgba, &dmg.mr_rgba, &dmg.normal_gl_rgba)
+            } else {
+                (
+                    &slot.composited_albedo_rgba,
+                    &slot.composited_mr_rgba,
+                    &slot.composited_normal_gl_rgba,
+                )
+            };
+
         let sample_px = |sx: usize, sy: usize| -> egui::Color32 {
             let i = (sy * sw + sx) * 4;
             match self.view_mode {
                 ViewMode::FinalPbr | ViewMode::Albedo | ViewMode::UvChecker => {
-                    let p = &slot.composited_albedo_rgba[i..i + 4];
-                    egui::Color32::from_rgb(p[0], p[1], p[2])
+                    let p = &albedo_buf[i..i + 4];
+                    if use_damaged && p[3] < 30 {
+                        let checker = ((sx / 16) + (sy / 16)) & 1 == 0;
+                        if checker {
+                            egui::Color32::from_rgb(36, 40, 48)
+                        } else {
+                            egui::Color32::from_rgb(20, 22, 28)
+                        }
+                    } else {
+                        egui::Color32::from_rgb(p[0], p[1], p[2])
+                    }
                 }
                 ViewMode::CamoMask => {
-                    let a = slot.composited_albedo_rgba[i + 3];
+                    let a = albedo_buf[i + 3];
                     egui::Color32::from_rgb(a, a, a)
                 }
                 ViewMode::Roughness => {
-                    let r = slot.composited_mr_rgba[i + 1];
+                    let r = mr_buf[i + 1];
                     egui::Color32::from_rgb(r, r, r)
                 }
                 ViewMode::Metallic => {
-                    let m = slot.composited_mr_rgba[i + 2];
+                    let m = mr_buf[i + 2];
                     egui::Color32::from_rgb(m, m, m)
                 }
                 ViewMode::Normals => {
-                    let n = &slot.composited_normal_gl_rgba[i..i + 4];
+                    let n = &nrm_buf[i..i + 4];
                     egui::Color32::from_rgb(n[0], n[1], n[2])
                 }
             }
         };
 
         let mut updated_partial = false;
-        if let Some((cached_idx, cached_rev, cached_mode, handle)) = self.uv_preview_cache.as_mut()
+        if let Some((cached_idx, cached_rev, cached_mode, cached_dmg, cached_dmg_rev, handle)) =
+            self.uv_preview_cache.as_mut()
             && *cached_idx == slot_idx
             && *cached_mode == self.view_mode
+            && *cached_dmg == use_damaged
+            && *cached_dmg_rev == dmg_rev
         {
             if *cached_rev == slot.revision {
                 return Some((handle.id(), [slot.width, slot.height]));
             }
-            if let Some(dirty) = slot.dirty_rect_since(*cached_rev) {
+            if !use_damaged && let Some(dirty) = slot.dirty_rect_since(*cached_rev) {
                 let px0 = ((dirty.x0 as f32 / scale).floor() as usize).min(pw.saturating_sub(1));
                 let py0 = ((dirty.y0 as f32 / scale).floor() as usize).min(ph.saturating_sub(1));
                 let px1 = ((dirty.x1 as f32 / scale).ceil() as usize + 1).clamp(px0 + 1, pw);
@@ -1025,12 +1053,19 @@ impl RivetlineApp {
                 color_img,
                 egui::TextureOptions::LINEAR,
             );
-            self.uv_preview_cache = Some((slot_idx, slot.revision, self.view_mode, handle));
+            self.uv_preview_cache = Some((
+                slot_idx,
+                slot.revision,
+                self.view_mode,
+                use_damaged,
+                dmg_rev,
+                handle,
+            ));
         }
 
         self.uv_preview_cache
             .as_ref()
-            .map(|(_, _, _, h)| (h.id(), [slot.width, slot.height]))
+            .map(|(_, _, _, _, _, h)| (h.id(), [slot.width, slot.height]))
     }
 
     fn brush_for_secondary(&self, use_secondary: bool) -> BrushSettings {
@@ -1375,6 +1410,33 @@ impl RivetlineApp {
                     for (mode, short_label) in MODE_SHORT {
                         if theme::pill_toggle(ui, self.view_mode == mode, short_label).clicked() {
                             self.view_mode = mode;
+                        }
+                    }
+
+                    let show_dmg_toggle = self.project.vehicle_kind == SkinVehicleKind::Aircraft
+                        || self
+                            .project
+                            .slots
+                            .get(self.project.active_slot)
+                            .is_some_and(|s| s.damage_settings.enabled || s.has_factory_damage());
+                    if show_dmg_toggle {
+                        ui.separator();
+                        let dmg_btn =
+                            theme::pill_toggle(ui, self.project.preview_damaged, "Damaged")
+                                .on_hover_text(
+                                    "Toggle aircraft battle-damage preview (_c_dmg / _n_dmg)",
+                                );
+                        if dmg_btn.clicked() {
+                            self.project.preview_damaged = !self.project.preview_damaged;
+                            if self.project.preview_damaged {
+                                if let Some(slot) =
+                                    self.project.slots.get_mut(self.project.active_slot)
+                                {
+                                    slot.damage_settings.enabled = true;
+                                }
+                                self.project.refresh_active_damage_previews();
+                            }
+                            self.uv_preview_cache = None;
                         }
                     }
 
@@ -2641,39 +2703,156 @@ impl RivetlineApp {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        // 1. Tank Camo Preview Card
-                        theme::section_card(ui, "Tank Camo Preview", |ui| {
-                            ui.checkbox(
-                                &mut self.project.camo_preview.enabled,
-                                "Live Tank Camo Compositor",
-                            );
-                            if self.project.camo_preview.enabled {
-                                ui.add_space(4.0);
-                                egui::Grid::new("camo_preview_grid")
-                                    .num_columns(2)
-                                    .spacing([8.0, 5.0])
-                                    .show(ui, |ui| {
-                                        ui.label("Scale");
-                                        ui.add(egui::Slider::new(
-                                            &mut self.project.camo_preview.scale,
-                                            0.4..=2.5,
-                                        ));
-                                        ui.end_row();
-                                        ui.label("Rotation °");
-                                        ui.add(egui::Slider::new(
-                                            &mut self.project.camo_preview.rotation_deg,
-                                            -180.0..=180.0,
-                                        ));
-                                        ui.end_row();
-                                        ui.label("Wear");
-                                        ui.add(egui::Slider::new(
-                                            &mut self.project.camo_preview.wear,
-                                            0.0..=1.0,
-                                        ));
-                                        ui.end_row();
+                        // 1. Aircraft Battle-Damage Card OR Tank Camo Preview Card
+                        if self.project.vehicle_kind == SkinVehicleKind::Aircraft {
+                            let active_slot = self.project.active_slot;
+                            let mut dmg_changed = false;
+                            theme::section_card(ui, "Aircraft Damage (_c_dmg / _n_dmg)", |ui| {
+                                if let Some(slot) = self.project.slots.get_mut(active_slot) {
+                                    let has_factory = slot.has_factory_damage();
+                                    ui.horizontal(|ui| {
+                                        if has_factory {
+                                            theme::badge_pill(
+                                                ui,
+                                                "Factory _dmg Mask",
+                                                theme::colors::SUCCESS,
+                                            );
+                                        } else {
+                                            theme::badge_pill(
+                                                ui,
+                                                "Procedural Damage",
+                                                theme::colors::ACCENT,
+                                            );
+                                        }
                                     });
+                                    ui.add_space(4.0);
+                                    if ui
+                                        .checkbox(
+                                            &mut slot.damage_settings.enabled,
+                                            "Auto-Generate _c_dmg / _n_dmg on Export",
+                                        )
+                                        .changed()
+                                    {
+                                        dmg_changed = true;
+                                    }
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        if theme::pill_toggle(
+                                            ui,
+                                            !self.project.preview_damaged,
+                                            "Intact",
+                                        )
+                                        .clicked()
+                                        {
+                                            self.project.preview_damaged = false;
+                                            dmg_changed = true;
+                                        }
+                                        if theme::pill_toggle(
+                                            ui,
+                                            self.project.preview_damaged,
+                                            "Damaged",
+                                        )
+                                        .clicked()
+                                        {
+                                            self.project.preview_damaged = true;
+                                            slot.damage_settings.enabled = true;
+                                            dmg_changed = true;
+                                        }
+                                    });
+                                    if slot.damage_settings.enabled {
+                                        ui.add_space(4.0);
+                                        egui::Grid::new("aircraft_dmg_grid")
+                                            .num_columns(2)
+                                            .spacing([8.0, 5.0])
+                                            .show(ui, |ui| {
+                                                ui.label("Intensity");
+                                                dmg_changed |= ui
+                                                    .add(egui::Slider::new(
+                                                        &mut slot.damage_settings.intensity,
+                                                        0.0..=1.5,
+                                                    ))
+                                                    .changed();
+                                                ui.end_row();
+                                                ui.label("Scorch");
+                                                dmg_changed |= ui
+                                                    .add(egui::Slider::new(
+                                                        &mut slot.damage_settings.scorch,
+                                                        0.0..=1.5,
+                                                    ))
+                                                    .changed();
+                                                ui.end_row();
+                                                if !has_factory {
+                                                    ui.label("Hole Density");
+                                                    dmg_changed |= ui
+                                                        .add(egui::Slider::new(
+                                                            &mut slot.damage_settings.hole_density,
+                                                            0.0..=1.0,
+                                                        ))
+                                                        .changed();
+                                                    ui.end_row();
+                                                    ui.label("Seed");
+                                                    ui.horizontal(|ui| {
+                                                        dmg_changed |= ui
+                                                            .add(
+                                                                egui::DragValue::new(
+                                                                    &mut slot.damage_settings.seed,
+                                                                )
+                                                                .speed(1),
+                                                            )
+                                                            .changed();
+                                                        if ui.small_button("Randomize").clicked() {
+                                                            slot.damage_settings.seed = slot
+                                                                .damage_settings
+                                                                .seed
+                                                                .wrapping_mul(1_664_525)
+                                                                .wrapping_add(1_013_904_223);
+                                                            dmg_changed = true;
+                                                        }
+                                                    });
+                                                    ui.end_row();
+                                                }
+                                            });
+                                    }
+                                }
+                            });
+                            if dmg_changed {
+                                self.project.refresh_active_damage_previews();
+                                self.uv_preview_cache = None;
                             }
-                        });
+                        } else {
+                            theme::section_card(ui, "Tank Camo Preview", |ui| {
+                                ui.checkbox(
+                                    &mut self.project.camo_preview.enabled,
+                                    "Live Tank Camo Compositor",
+                                );
+                                if self.project.camo_preview.enabled {
+                                    ui.add_space(4.0);
+                                    egui::Grid::new("camo_preview_grid")
+                                        .num_columns(2)
+                                        .spacing([8.0, 5.0])
+                                        .show(ui, |ui| {
+                                            ui.label("Scale");
+                                            ui.add(egui::Slider::new(
+                                                &mut self.project.camo_preview.scale,
+                                                0.4..=2.5,
+                                            ));
+                                            ui.end_row();
+                                            ui.label("Rotation °");
+                                            ui.add(egui::Slider::new(
+                                                &mut self.project.camo_preview.rotation_deg,
+                                                -180.0..=180.0,
+                                            ));
+                                            ui.end_row();
+                                            ui.label("Wear");
+                                            ui.add(egui::Slider::new(
+                                                &mut self.project.camo_preview.wear,
+                                                0.0..=1.0,
+                                            ));
+                                            ui.end_row();
+                                        });
+                                }
+                            });
+                        }
 
                         // 2. Paint.NET-Style Layers Card
                         let active_slot = self.project.active_slot;
@@ -4275,6 +4454,7 @@ impl RivetlineApp {
                     ActiveTool::Brush | ActiveTool::Eraser | ActiveTool::PaintBucket
                 ) && self.brush.symmetry_x;
 
+                self.project.refresh_active_damage_previews();
                 let cb = self.viewport_sync.build_callback(
                     &self.project,
                     &self.camera,

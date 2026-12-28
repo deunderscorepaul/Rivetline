@@ -121,6 +121,11 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let metallic = clamp(mr_sample.b, 0.0, 1.0);
     let mode = u32(u_frame.display_params.x + 0.5);
 
+    // Punch transparent bullet-hole cutouts when previewing aircraft `_c_dmg` textures
+    if u_frame.camera_pos.w > 0.5 && u_frame.camo_params.w < 0.5 && mode != 2u && mode != 6u && camo_passthrough < 0.12 {
+        discard;
+    }
+
     // Tank camo compositor: verified WT polarity (alpha=0 blocks camo -> custom paint, alpha=1 lets camo through)
     var base_srgb = albedo_sample.rgb;
     if u_frame.camo_params.w > 0.5 {

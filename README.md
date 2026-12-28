@@ -7,7 +7,7 @@
 > [!NOTE]
 > **Early Access / Active Development (AI-Assisted Project)**
 >
-> Rivetline works end-to-end with real extracted War Thunder 3D aircraft and tank models (`.wtveh`), 4K DDS/TGA skins, built-in vector text, and MCP automation. It is still under active development—some edge cases and Phase 6 damage-state workflows (`_c_dmg` / `_n_dmg`) are in progress. Always back up your `UserSkins/` folder before overwriting existing skins.
+> Rivetline works end-to-end with real extracted War Thunder 3D aircraft and tank models (`.wtveh`), 4K DDS/TGA skins, built-in vector text, aircraft battle-damage texture generation (`_c_dmg` / `_n_dmg`), and MCP automation. It is still under active development—always back up your `UserSkins/` folder before overwriting existing skins.
 
 [![CI](https://github.com/deunderscorepaul/Rivetline/actions/workflows/ci.yml/badge.svg)](https://github.com/deunderscorepaul/Rivetline/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
@@ -134,7 +134,8 @@ cargo build --release --workspace
 - [x] **Phase 3:** Stroke-grouped Undo/Redo (`Arc<RgbaTexture>`), seam-aware native-4K 3D frustum decal projection with UV-gutter dilation & 2×2 supersampling, linked cross-part decals, and seamless tri-planar 3D camouflage.
 - [x] **Phase 4:** Parallel AO, Curvature, World Height & Up-Normal mesh map baker powering automatic bare-metal edge chipping, crevice grime, lower-hull mud & dust, and top dust/frost weathering.
 - [x] **Phase 5:** Built-in Vector Text Tool (`skrifa` + `tiny-skia`), 25-tool MCP server (`rivetline-cli mcp`), verified `.wtveh` auto-binding on real aircraft & tank packs, one-click `UserSkins` quick re-export (`Cmd/Ctrl+E`), and WT Live `.zip` bundles.
-- [ ] **Phase 6 (v2):** Damage state (`_c_dmg` / `_n_dmg`) auto-generation, intact/damaged viewport toggle, and external editor live file-watch round-trip.
+- [x] **Phase 6a:** Aircraft battle-damage skin textures (`_c_dmg` / `_n_dmg`) auto-generation (factory mask transfer + procedural bullet holes/scorch/bent normals), `.blk` auto-wiring, and live intact/damaged 3D & 2D viewport toggle.
+- [ ] **Phase 6b (v2):** External editor live file-watch round-trip.
 
 ---
 

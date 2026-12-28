@@ -3,9 +3,11 @@
 //! X=0 symmetry, multi-variant `.blk` management, and `.wtskin` / `UserSkins/` export.
 
 pub mod bake;
+pub mod damage;
 pub mod shape;
 pub mod text;
 pub use bake::{BakedMeshMaps, bake_slot_mesh_maps};
+pub use damage::{DamageMaps, DamageSettings, generate_damage_maps};
 pub use shape::{
     ShapeBorderJoin, ShapeFillKind, ShapeImageFit, VectorShapeKind, VectorShapeSpec,
     VectorShapeStyle, render_line_rgba, render_shape_rgba, render_shape_spec_rgba,
@@ -523,6 +525,20 @@ pub struct TextureSlot {
     pub color_filename: Option<String>,
     /// Target `_n` filename for export, e.g. `jas39c_n.dds`.
     pub normal_filename: Option<String>,
+    /// Optional target `_c_dmg` filename for battle-damage export, e.g. `saab_ja37di_c_dmg.dds`.
+    pub damage_color_filename: Option<String>,
+    /// Optional target `_n_dmg` filename for battle-damage export, e.g. `saab_ja37di_n_dmg.dds`.
+    pub damage_normal_filename: Option<String>,
+    /// Optional factory/imported `*_c_dmg` texture used as damage mask source.
+    pub factory_damage_color: Option<Arc<RgbaTexture>>,
+    /// Optional factory/imported `*_n_dmg` texture used as dent/material delta source.
+    pub factory_damage_normal: Option<Arc<RgbaTexture>>,
+    /// Auto-generation settings for aircraft battle-damage skin textures (`_c_dmg` / `_n_dmg`).
+    pub damage_settings: DamageSettings,
+    /// Cached GPU-ready damaged preview buffers.
+    pub damage_preview: Option<DamageMaps>,
+    /// Monotonically incremented whenever `damage_preview` is regenerated.
+    pub damage_revision: u64,
     /// Keep factory `_n` rivets & panel lines preserved under painted layers.
     pub preserve_factory_normals: bool,
 
@@ -610,6 +626,13 @@ impl TextureSlot {
             height,
             color_filename,
             normal_filename,
+            damage_color_filename: None,
+            damage_normal_filename: None,
+            factory_damage_color: None,
+            factory_damage_normal: None,
+            damage_settings: DamageSettings::default(),
+            damage_preview: None,
+            damage_revision: 0,
             is_stock_accessory: false,
             preserve_factory_normals: true,
             base_albedo_rgba,
@@ -2187,6 +2210,113 @@ impl TextureSlot {
             &nrm,
         )?)
     }
+
+    /// Returns `true` if this slot has a factory/imported `*_c_dmg` or `*_n_dmg` mask.
+    pub fn has_factory_damage(&self) -> bool {
+        self.factory_damage_color.is_some() || self.factory_damage_normal.is_some()
+    }
+
+    /// Ensure `self.damage_preview` matches the current composited revision and `damage_settings`.
+    pub fn ensure_damage_preview(&mut self) -> &DamageMaps {
+        let hash = self.damage_settings.fingerprint();
+        let needs_regen = !matches!(
+            &self.damage_preview,
+            Some(prev) if prev.source_revision == self.revision && prev.settings_hash == hash
+        );
+        if needs_regen {
+            let maps = damage::generate_damage_maps(self, self.damage_settings);
+            self.damage_preview = Some(maps);
+            self.damage_revision = self.damage_revision.wrapping_add(1);
+        }
+        self.damage_preview
+            .as_ref()
+            .expect("damage_preview populated")
+    }
+
+    /// Derive the export filename for this slot's damaged albedo (`*_c_dmg.<ext>`).
+    pub fn derived_damage_color_filename(&self, ext: &str) -> Option<String> {
+        if let Some(ref f) = self.damage_color_filename {
+            return Some(swap_extension(f, ext));
+        }
+        let c_name = self.color_filename.as_deref()?;
+        let stem = Path::new(c_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(c_name);
+        if stem.to_ascii_lowercase().ends_with("_dmg") {
+            return Some(format!("{stem}.{ext}"));
+        }
+        Some(format!("{stem}_dmg.{ext}"))
+    }
+
+    /// Derive the export filename for this slot's damaged packed normal (`*_n_dmg.<ext>`).
+    pub fn derived_damage_normal_filename(&self, ext: &str) -> Option<String> {
+        if let Some(ref f) = self.damage_normal_filename {
+            return Some(swap_extension(f, ext));
+        }
+        let n_name = self.normal_filename.as_deref()?;
+        let stem = Path::new(n_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(n_name);
+        if stem.to_ascii_lowercase().ends_with("_dmg") {
+            return Some(format!("{stem}.{ext}"));
+        }
+        Some(format!("{stem}_dmg.{ext}"))
+    }
+
+    /// Build a Dagor `*_c_dmg` RGBA8 texture from the current layer stack and `damage_settings`.
+    pub fn export_damage_color_texture(&self) -> Result<RgbaTexture> {
+        let hash = self.damage_settings.fingerprint();
+        let owned;
+        let maps = match &self.damage_preview {
+            Some(prev) if prev.source_revision == self.revision && prev.settings_hash == hash => {
+                prev
+            }
+            _ => {
+                owned = damage::generate_damage_maps(self, self.damage_settings);
+                &owned
+            }
+        };
+        Ok(RgbaTexture::new(
+            self.width,
+            self.height,
+            maps.albedo_rgba.clone(),
+        )?)
+    }
+
+    /// Build a Dagor `*_n_dmg` RGBA8 texture from the current layer stack and `damage_settings`.
+    pub fn export_damage_dagor_normal_texture(&self) -> Result<RgbaTexture> {
+        let hash = self.damage_settings.fingerprint();
+        let owned;
+        let maps = match &self.damage_preview {
+            Some(prev) if prev.source_revision == self.revision && prev.settings_hash == hash => {
+                prev
+            }
+            _ => {
+                owned = damage::generate_damage_maps(self, self.damage_settings);
+                &owned
+            }
+        };
+        let px = (self.width as usize) * (self.height as usize);
+        let mut roughness = Vec::with_capacity(px);
+        let mut metallic = Vec::with_capacity(px);
+        let mut normal_rgb = Vec::with_capacity(px * 3);
+        for c in maps.mr_rgba.chunks_exact(4) {
+            roughness.push(c[1]);
+            metallic.push(c[2]);
+        }
+        for c in maps.normal_gl_rgba.chunks_exact(4) {
+            normal_rgb.extend_from_slice(&[c[0], c[1], c[2]]);
+        }
+        Ok(pack_dagor_normal(
+            self.width,
+            self.height,
+            &roughness,
+            &metallic,
+            &normal_rgb,
+        )?)
+    }
 }
 
 /// One `.blk` variant target to write on export (supports multi-variant folders like JAS39A/C/Hungary/SA/Thailand).
@@ -2222,6 +2352,8 @@ pub struct SkinProject {
     pub camo_swatch_slot: Option<usize>,
     pub variants: Vec<VariantTarget>,
     pub camo_preview: TankCamoPreviewParams,
+    /// When `true`, 3D & 2D viewports display auto-generated battle-damage (`_c_dmg` / `_n_dmg`) textures.
+    pub preview_damaged: bool,
     /// Monotonically incremented whenever the 3D mesh changes (triggers GPU mesh buffer rebuild).
     pub mesh_revision: u64,
     next_decal_group_id: u64,
@@ -2263,6 +2395,7 @@ impl SkinProject {
                 enabled: false,
                 ..Default::default()
             },
+            preview_damaged: false,
             mesh_revision: 1,
             next_decal_group_id: 1,
             undo_stack: Vec::new(),
@@ -2285,36 +2418,93 @@ impl SkinProject {
             .first()
             .ok_or_else(|| anyhow!("No `.blk` files found in {}", dir.display()))?;
 
-        let mut part_groups: BTreeMap<
-            (String, bool),
-            (VehiclePart, TextureRole, Option<String>, Option<String>),
-        > = BTreeMap::new();
+        struct SlotGroup {
+            part: VehiclePart,
+            role: TextureRole,
+            c_file: Option<String>,
+            n_file: Option<String>,
+            c_dmg_file: Option<String>,
+            n_dmg_file: Option<String>,
+        }
+        let mut part_groups: BTreeMap<(String, bool), SlotGroup> = BTreeMap::new();
         for m in &primary.mappings {
             match m.role {
                 TextureRole::AlbedoColor => {
                     let key = (mapping_pair_stem(&m.from), false);
-                    let entry = part_groups
-                        .entry(key)
-                        .or_insert_with(|| (m.part.clone(), TextureRole::AlbedoColor, None, None));
-                    entry.2 = Some(m.to.clone());
+                    let entry = part_groups.entry(key).or_insert_with(|| SlotGroup {
+                        part: m.part.clone(),
+                        role: TextureRole::AlbedoColor,
+                        c_file: None,
+                        n_file: None,
+                        c_dmg_file: None,
+                        n_dmg_file: None,
+                    });
+                    entry.c_file = Some(m.to.clone());
                 }
                 TextureRole::PackedNormal => {
                     let key = (mapping_pair_stem(&m.from), false);
-                    let entry = part_groups
-                        .entry(key)
-                        .or_insert_with(|| (m.part.clone(), TextureRole::AlbedoColor, None, None));
-                    entry.3 = Some(m.to.clone());
+                    let entry = part_groups.entry(key).or_insert_with(|| SlotGroup {
+                        part: m.part.clone(),
+                        role: TextureRole::AlbedoColor,
+                        c_file: None,
+                        n_file: None,
+                        c_dmg_file: None,
+                        n_dmg_file: None,
+                    });
+                    entry.n_file = Some(m.to.clone());
+                }
+                TextureRole::DamageAlbedo => {
+                    let key = (mapping_pair_stem(&m.from), false);
+                    let entry = part_groups.entry(key).or_insert_with(|| SlotGroup {
+                        part: m.part.clone(),
+                        role: TextureRole::AlbedoColor,
+                        c_file: None,
+                        n_file: None,
+                        c_dmg_file: None,
+                        n_dmg_file: None,
+                    });
+                    entry.c_dmg_file = Some(m.to.clone());
+                }
+                TextureRole::DamageNormal => {
+                    let key = (mapping_pair_stem(&m.from), false);
+                    let entry = part_groups.entry(key).or_insert_with(|| SlotGroup {
+                        part: m.part.clone(),
+                        role: TextureRole::AlbedoColor,
+                        c_file: None,
+                        n_file: None,
+                        c_dmg_file: None,
+                        n_dmg_file: None,
+                    });
+                    entry.n_dmg_file = Some(m.to.clone());
                 }
                 other => {
                     let key = (format!("{:?}:{}", other, m.to), true);
-                    part_groups.insert(key, (m.part.clone(), other, Some(m.to.clone()), None));
+                    part_groups.insert(
+                        key,
+                        SlotGroup {
+                            part: m.part.clone(),
+                            role: other,
+                            c_file: Some(m.to.clone()),
+                            n_file: None,
+                            c_dmg_file: None,
+                            n_dmg_file: None,
+                        },
+                    );
                 }
             }
         }
 
         let mut slots = Vec::new();
         let mut camo_swatch_slot = None;
-        for ((key, _), (part, role, c_file, n_file)) in part_groups {
+        for ((key, _), grp) in part_groups {
+            let SlotGroup {
+                part,
+                role,
+                c_file,
+                n_file,
+                c_dmg_file,
+                n_dmg_file,
+            } = grp;
             let c_tex = c_file
                 .as_deref()
                 .map(|f| dir.join(f))
@@ -2322,6 +2512,18 @@ impl SkinProject {
                 .map(|p| read_texture(&p))
                 .transpose()?;
             let n_tex = n_file
+                .as_deref()
+                .map(|f| dir.join(f))
+                .filter(|p| p.exists())
+                .map(|p| read_texture(&p))
+                .transpose()?;
+            let c_dmg_tex = c_dmg_file
+                .as_deref()
+                .map(|f| dir.join(f))
+                .filter(|p| p.exists())
+                .map(|p| read_texture(&p))
+                .transpose()?;
+            let n_dmg_tex = n_dmg_file
                 .as_deref()
                 .map(|f| dir.join(f))
                 .filter(|p| p.exists())
@@ -2349,7 +2551,7 @@ impl SkinProject {
                 camo_swatch_slot = Some(slots.len());
             }
 
-            slots.push(TextureSlot::from_base_textures(
+            let mut slot = TextureSlot::from_base_textures(
                 key,
                 label,
                 part,
@@ -2358,7 +2560,21 @@ impl SkinProject {
                 n_tex.as_ref(),
                 c_file,
                 n_file,
-            ));
+            );
+            slot.damage_color_filename = c_dmg_file;
+            slot.damage_normal_filename = n_dmg_file;
+            if let Some(t) = c_dmg_tex {
+                slot.factory_damage_color = Some(Arc::new(t));
+                slot.damage_settings.enabled = true;
+            }
+            if let Some(t) = n_dmg_tex {
+                slot.factory_damage_normal = Some(Arc::new(t));
+                slot.damage_settings.enabled = true;
+            }
+            if slot.damage_color_filename.is_some() || slot.damage_normal_filename.is_some() {
+                slot.damage_settings.enabled = true;
+            }
+            slots.push(slot);
         }
 
         if slots.is_empty() {
@@ -2418,6 +2634,7 @@ impl SkinProject {
                 enabled: is_tank,
                 ..Default::default()
             },
+            preview_damaged: false,
             mesh_revision: 1,
             next_decal_group_id: 1,
             undo_stack: Vec::new(),
@@ -3888,6 +4105,18 @@ impl SkinProject {
         changed
     }
 
+    /// Refresh cached battle-damage preview buffers for all damage-enabled slots.
+    pub fn refresh_active_damage_previews(&mut self) {
+        if !self.preview_damaged {
+            return;
+        }
+        for slot in &mut self.slots {
+            if !slot.is_stock_accessory && slot.damage_settings.enabled {
+                let _ = slot.ensure_damage_preview();
+            }
+        }
+    }
+
     /// Export all modified textures + multi-variant `.blk` files to a `UserSkins/<name>` directory.
     pub fn export_to_userskins(
         &self,
@@ -3903,6 +4132,9 @@ impl SkinProject {
         };
 
         let mut renamed_files: BTreeMap<String, String> = BTreeMap::new();
+        // Per-slot stem -> (exported _c_dmg filename, exported _n_dmg filename)
+        let mut dmg_outputs_by_stem: BTreeMap<String, (Option<String>, Option<String>)> =
+            BTreeMap::new();
         for slot in &self.slots {
             if slot.is_stock_accessory {
                 continue;
@@ -3923,6 +4155,36 @@ impl SkinProject {
                 renamed_files.insert(n_name.clone(), target_name);
                 written.push(out_path);
             }
+            if slot.damage_settings.enabled && slot.role == TextureRole::AlbedoColor {
+                let mut exported_c_dmg = None;
+                let mut exported_n_dmg = None;
+                if let Some(target_name) = slot.derived_damage_color_filename(ext) {
+                    let out_path = out_dir.join(&target_name);
+                    let tex = slot.export_damage_color_texture()?;
+                    write_texture(&tex, &out_path, options)?;
+                    if let Some(ref orig) = slot.damage_color_filename {
+                        renamed_files.insert(orig.clone(), target_name.clone());
+                    }
+                    exported_c_dmg = Some(target_name);
+                    written.push(out_path);
+                }
+                if let Some(target_name) = slot.derived_damage_normal_filename(ext) {
+                    let out_path = out_dir.join(&target_name);
+                    let tex = slot.export_damage_dagor_normal_texture()?;
+                    write_texture(&tex, &out_path, options)?;
+                    if let Some(ref orig) = slot.damage_normal_filename {
+                        renamed_files.insert(orig.clone(), target_name.clone());
+                    }
+                    exported_n_dmg = Some(target_name);
+                    written.push(out_path);
+                }
+                if exported_c_dmg.is_some() || exported_n_dmg.is_some() {
+                    dmg_outputs_by_stem.insert(
+                        slot.id.to_ascii_lowercase(),
+                        (exported_c_dmg, exported_n_dmg),
+                    );
+                }
+            }
         }
 
         // Write every configured variant `.blk` file
@@ -3932,7 +4194,10 @@ impl SkinProject {
                 type_tag: "t".into(),
                 value: v.skin_name.clone(),
             }];
+            let mut existing_froms: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             for m in &v.mappings {
+                existing_froms.insert(m.from.to_ascii_lowercase());
                 let to_name = renamed_files
                     .get(&m.to)
                     .cloned()
@@ -3963,6 +4228,57 @@ impl SkinProject {
                     },
                     items: block_items,
                 });
+            }
+            // Auto-append missing `*_c_dmg*` / `*_n_dmg*` replace_tex entries for damage-enabled slots
+            for m in &v.mappings {
+                let stem = mapping_pair_stem(&m.from);
+                let Some((c_dmg_to, n_dmg_to)) = dmg_outputs_by_stem.get(&stem) else {
+                    continue;
+                };
+                if m.role == TextureRole::AlbedoColor
+                    && let Some(to_name) = c_dmg_to
+                {
+                    let from_dmg = format!("{}_dmg*", m.from.trim_end_matches('*'));
+                    if existing_froms.insert(from_dmg.to_ascii_lowercase()) {
+                        items.push(BlkItem::Block {
+                            name: "replace_tex".into(),
+                            items: vec![
+                                BlkItem::Param {
+                                    key: "from".into(),
+                                    type_tag: "t".into(),
+                                    value: from_dmg,
+                                },
+                                BlkItem::Param {
+                                    key: "to".into(),
+                                    type_tag: "t".into(),
+                                    value: to_name.clone(),
+                                },
+                            ],
+                        });
+                    }
+                }
+                if m.role == TextureRole::PackedNormal
+                    && let Some(to_name) = n_dmg_to
+                {
+                    let from_dmg = format!("{}_dmg*", m.from.trim_end_matches('*'));
+                    if existing_froms.insert(from_dmg.to_ascii_lowercase()) {
+                        items.push(BlkItem::Block {
+                            name: "replace_tex".into(),
+                            items: vec![
+                                BlkItem::Param {
+                                    key: "from".into(),
+                                    type_tag: "t".into(),
+                                    value: from_dmg,
+                                },
+                                BlkItem::Param {
+                                    key: "to".into(),
+                                    type_tag: "t".into(),
+                                    value: to_name.clone(),
+                                },
+                            ],
+                        });
+                    }
+                }
             }
             let doc = BlkDocument { items };
             let blk_path = out_dir.join(format!("{}.blk", v.variant_id));
@@ -4023,6 +4339,9 @@ impl SkinProject {
             height: u32,
             color_filename: &'a Option<String>,
             normal_filename: &'a Option<String>,
+            damage_color_filename: &'a Option<String>,
+            damage_normal_filename: &'a Option<String>,
+            damage_settings: DamageSettings,
             preserve_factory_normals: bool,
         }
 
@@ -4049,6 +4368,9 @@ impl SkinProject {
                     height: s.height,
                     color_filename: &s.color_filename,
                     normal_filename: &s.normal_filename,
+                    damage_color_filename: &s.damage_color_filename,
+                    damage_normal_filename: &s.damage_normal_filename,
+                    damage_settings: s.damage_settings,
                     preserve_factory_normals: s.preserve_factory_normals,
                 })
                 .collect(),
@@ -4091,6 +4413,12 @@ impl SkinProject {
             role: TextureRole,
             color_filename: Option<String>,
             normal_filename: Option<String>,
+            #[serde(default)]
+            damage_color_filename: Option<String>,
+            #[serde(default)]
+            damage_normal_filename: Option<String>,
+            #[serde(default)]
+            damage_settings: DamageSettings,
             preserve_factory_normals: bool,
         }
 
@@ -4116,6 +4444,9 @@ impl SkinProject {
                 s.color_filename,
                 s.normal_filename,
             );
+            slot.damage_color_filename = s.damage_color_filename;
+            slot.damage_normal_filename = s.damage_normal_filename;
+            slot.damage_settings = s.damage_settings;
             slot.preserve_factory_normals = s.preserve_factory_normals;
             slot.recomposite();
             slots.push(slot);
@@ -4144,6 +4475,7 @@ impl SkinProject {
             camo_swatch_slot,
             variants: meta.variants,
             camo_preview: meta.camo_preview,
+            preview_damaged: false,
             mesh_revision: 1,
             next_decal_group_id: 1,
             undo_stack: Vec::new(),
@@ -4353,7 +4685,7 @@ pub fn eval_camo_preset(preset: CamoPreset, x: f32, y: f32, seed: u32) -> [u8; 3
 /// while distinct sub-parts (e.g., `saab_ja37_interior_c*` vs `saab_ja37d_c*`) never collide.
 fn mapping_pair_stem(from: &str) -> String {
     let s = from.trim_end_matches('*').to_ascii_lowercase();
-    for suffix in ["_camo_c", "_c", "_n", "_a"] {
+    for suffix in ["_c_dmg", "_n_dmg", "_camo_c", "_c", "_n", "_a"] {
         if let Some(base) = s.strip_suffix(suffix) {
             return base.to_string();
         }
@@ -4427,6 +4759,8 @@ mod tests {
     fn mapping_pair_stem_and_hidden_fx_material_rules() {
         assert_eq!(mapping_pair_stem("saab_ja37_camo_c*"), "saab_ja37");
         assert_eq!(mapping_pair_stem("saab_ja37_n*"), "saab_ja37");
+        assert_eq!(mapping_pair_stem("saab_ja37_c_dmg*"), "saab_ja37");
+        assert_eq!(mapping_pair_stem("saab_ja37_n_dmg*"), "saab_ja37");
         assert_eq!(mapping_pair_stem("saab_ja37d_c*"), "saab_ja37d");
         assert_eq!(mapping_pair_stem("saab_ja37d_n*"), "saab_ja37d");
         assert_eq!(
@@ -4629,5 +4963,79 @@ mod tests {
             (visible_thick_m - req_thick).abs() < 0.001,
             "expected visible thickness ~{req_thick}m, got {visible_thick_m}m (size_m={size_m:?})"
         );
+    }
+
+    #[test]
+    fn export_aircraft_with_damage_enabled_writes_dmg_textures_and_blk_entries() {
+        let base_c =
+            RgbaTexture::new(64, 64, vec![200, 205, 210, 255].repeat(64 * 64)).expect("base");
+        let mut slot = TextureSlot::from_base_textures(
+            "saab_ja37di".into(),
+            "Airframe".into(),
+            VehiclePart::Airframe,
+            TextureRole::AlbedoColor,
+            Some(&base_c),
+            None,
+            Some("saab_ja37di_c.dds".into()),
+            Some("saab_ja37di_n.dds".into()),
+        );
+        slot.damage_settings = DamageSettings {
+            enabled: true,
+            intensity: 0.85,
+            scorch: 0.7,
+            hole_density: 0.75,
+            seed: 7,
+        };
+        let mut proj = SkinProject::empty_preview();
+        proj.title = "dmg_export_test".into();
+        proj.slots = vec![slot];
+        proj.variants = vec![VariantTarget {
+            variant_id: "saab_ja37di".into(),
+            skin_name: "user".into(),
+            mappings: vec![
+                TextureMapping::new(
+                    MappingKind::ReplaceTex,
+                    "saab_ja37di_c*".into(),
+                    "saab_ja37di_c.dds".into(),
+                    None,
+                ),
+                TextureMapping::new(
+                    MappingKind::ReplaceTex,
+                    "saab_ja37di_n*".into(),
+                    "saab_ja37di_n.dds".into(),
+                    None,
+                ),
+            ],
+        }];
+
+        let out_dir =
+            std::env::temp_dir().join(format!("rivetline_dmg_export_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&out_dir);
+        let written = proj
+            .export_to_userskins(
+                &out_dir,
+                ExportOptions {
+                    format: wt_dds::ExportFormat::Png32,
+                    ..Default::default()
+                },
+            )
+            .expect("export with dmg");
+
+        let names: Vec<String> = written
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(String::from))
+            .collect();
+        assert!(names.contains(&"saab_ja37di_c.png".to_string()));
+        assert!(names.contains(&"saab_ja37di_n.png".to_string()));
+        assert!(names.contains(&"saab_ja37di_c_dmg.png".to_string()));
+        assert!(names.contains(&"saab_ja37di_n_dmg.png".to_string()));
+        assert!(names.contains(&"saab_ja37di.blk".to_string()));
+
+        let blk = fs::read_to_string(out_dir.join("saab_ja37di.blk")).expect("read blk");
+        assert!(blk.contains("saab_ja37di_c_dmg*"));
+        assert!(blk.contains("saab_ja37di_c_dmg.png"));
+        assert!(blk.contains("saab_ja37di_n_dmg*"));
+        assert!(blk.contains("saab_ja37di_n_dmg.png"));
+        let _ = fs::remove_dir_all(&out_dir);
     }
 }
