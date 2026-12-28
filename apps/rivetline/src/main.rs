@@ -2014,19 +2014,33 @@ impl RivetlineApp {
                                         .num_columns(2)
                                         .spacing([8.0, 5.0])
                                         .show(ui, |ui| {
-                                            ui.label(if self.active_tool == ActiveTool::Line {
-                                                "Width"
+                                            if self.workspace_view == WorkspaceView::Pixel2D
+                                                && self.pixel_snap
+                                            {
+                                                ui.label("Size (px)");
+                                                ui.add(
+                                                    egui::Slider::new(
+                                                        &mut self.pixel_brush_size_px,
+                                                        1..=512,
+                                                    )
+                                                    .logarithmic(true)
+                                                    .suffix(" px"),
+                                                );
                                             } else {
-                                                "Radius"
-                                            });
-                                            ui.add(
-                                                egui::Slider::new(
-                                                    &mut self.brush.radius_uv,
-                                                    0.00025..=0.50,
-                                                )
-                                                .logarithmic(true)
-                                                .max_decimals(4),
-                                            );
+                                                ui.label(if self.active_tool == ActiveTool::Line {
+                                                    "Width"
+                                                } else {
+                                                    "Radius"
+                                                });
+                                                ui.add(
+                                                    egui::Slider::new(
+                                                        &mut self.brush.radius_uv,
+                                                        0.00025..=0.50,
+                                                    )
+                                                    .logarithmic(true)
+                                                    .max_decimals(4),
+                                                );
+                                            }
                                             ui.end_row();
 
                                             ui.label("Hardness");
@@ -5094,9 +5108,22 @@ impl RivetlineApp {
                 // 2. Synchronized Paint.NET-Style 2D UV / Pixel Editor Canvas
                 if let Some(r2d) = rect_2d {
                     let is_pixel_mode = self.workspace_view == WorkspaceView::Pixel2D;
-                    let p2d = ui.painter().with_clip_rect(r2d);
-                    p2d.rect_filled(r2d, 0.0, theme::colors::CANVAS_BG);
-                    let pane_resp = ui.allocate_rect(r2d, egui::Sense::click_and_drag());
+                    let (toolbar_rect, canvas_rect) = if is_pixel_mode {
+                        let tb = egui::Rect::from_min_max(
+                            r2d.left_top() + egui::vec2(10.0, 6.0),
+                            egui::pos2(r2d.right() - 10.0, r2d.top() + 38.0),
+                        );
+                        let cv = egui::Rect::from_min_max(
+                            egui::pos2(r2d.left(), r2d.top() + 44.0),
+                            r2d.max,
+                        );
+                        (Some(tb), cv)
+                    } else {
+                        (None, r2d)
+                    };
+                    ui.painter().rect_filled(r2d, 0.0, theme::colors::CANVAS_BG);
+                    let p2d = ui.painter().with_clip_rect(canvas_rect);
+                    let pane_resp = ui.allocate_rect(canvas_rect, egui::Sense::click_and_drag());
 
                     let slot_dims = self
                         .project
@@ -5107,15 +5134,15 @@ impl RivetlineApp {
                     if let Some([tw, th]) = slot_dims {
                         let tex_aspect = tw as f32 / th.max(1) as f32;
                         let pad = if is_pixel_mode { 14.0 } else { 20.0 };
-                        let top_bar_h = if is_pixel_mode { 46.0 } else { 36.0 };
-                        let avail_w = (r2d.width() - pad * 2.0).max(16.0);
-                        let avail_h = (r2d.height() - pad * 2.0 - top_bar_h).max(16.0);
+                        let top_bar_h = if is_pixel_mode { 0.0 } else { 36.0 };
+                        let avail_w = (canvas_rect.width() - pad * 2.0).max(16.0);
+                        let avail_h = (canvas_rect.height() - pad * 2.0 - top_bar_h).max(16.0);
                         let (base_w, base_h) = if avail_w / avail_h > tex_aspect {
                             (avail_h * tex_aspect, avail_h)
                         } else {
                             (avail_w, avail_w / tex_aspect)
                         };
-                        let y_off = if is_pixel_mode { 18.0 } else { 12.0 };
+                        let y_off = if is_pixel_mode { 0.0 } else { 12.0 };
                         let max_zoom = if is_pixel_mode { 64.0 } else { 16.0 };
 
                         // Paint.NET-style zoom around pointer via scroll wheel
@@ -5126,7 +5153,7 @@ impl RivetlineApp {
                                 let old_zoom = self.uv_zoom;
                                 let new_zoom = (old_zoom * factor).clamp(0.25, max_zoom);
                                 if let Some(ptr) = ctx.input(|i| i.pointer.hover_pos()) {
-                                    let base_center = r2d.center() + egui::vec2(0.0, y_off);
+                                    let base_center = canvas_rect.center() + egui::vec2(0.0, y_off);
                                     let rel = ptr - (base_center + self.uv_pan);
                                     self.uv_pan -= rel * (new_zoom / old_zoom - 1.0);
                                 }
@@ -5145,7 +5172,7 @@ impl RivetlineApp {
                         let dw = base_w * self.uv_zoom;
                         let dh = base_h * self.uv_zoom;
                         let img_rect = egui::Rect::from_center_size(
-                            r2d.center() + egui::vec2(0.0, y_off) + self.uv_pan,
+                            canvas_rect.center() + egui::vec2(0.0, y_off) + self.uv_pan,
                             egui::vec2(dw, dh),
                         );
                         let px_to_sc_w = img_rect.width() / tw as f32;
@@ -5153,16 +5180,16 @@ impl RivetlineApp {
 
                         if is_pixel_mode {
                             // Compute visible texel crop for crisp 1:1 NEAREST rendering
-                            let vx0 = ((r2d.left() - img_rect.left()) / px_to_sc_w)
+                            let vx0 = ((canvas_rect.left() - img_rect.left()) / px_to_sc_w)
                                 .floor()
                                 .clamp(0.0, (tw - 1) as f32) as u32;
-                            let vy0 = ((r2d.top() - img_rect.top()) / px_to_sc_h)
+                            let vy0 = ((canvas_rect.top() - img_rect.top()) / px_to_sc_h)
                                 .floor()
                                 .clamp(0.0, (th - 1) as f32) as u32;
-                            let vx1 = ((r2d.right() - img_rect.left()) / px_to_sc_w)
+                            let vx1 = ((canvas_rect.right() - img_rect.left()) / px_to_sc_w)
                                 .ceil()
                                 .clamp((vx0 + 1) as f32, tw as f32) as u32;
-                            let vy1 = ((r2d.bottom() - img_rect.top()) / px_to_sc_h)
+                            let vy1 = ((canvas_rect.bottom() - img_rect.top()) / px_to_sc_h)
                                 .ceil()
                                 .clamp((vy0 + 1) as f32, th as f32) as u32;
 
@@ -6214,12 +6241,8 @@ impl RivetlineApp {
                         }
 
                         let zoom_pct = (self.uv_zoom * 100.0).round() as i32;
-                        if is_pixel_mode {
-                            // Floating Paint.NET-style 2D Pixel Editor toolbar strip
-                            let bar_rect = egui::Rect::from_min_max(
-                                r2d.left_top() + egui::vec2(10.0, 8.0),
-                                egui::pos2(r2d.right() - 10.0, r2d.top() + 40.0),
-                            );
+                        if let Some(bar_rect) = toolbar_rect {
+                            // Non-overlapping Paint.NET-style 2D Pixel Editor toolbar strip
                             ui.painter().rect(
                                 bar_rect,
                                 egui::CornerRadius::same(7),
