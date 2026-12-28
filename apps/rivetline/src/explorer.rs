@@ -65,6 +65,7 @@ pub struct WtVehicleExplorer {
     preview_pending_key: Option<(String, f32)>,
     extract_status: Option<String>,
     has_started_initial_scan: bool,
+    just_opened: bool,
 }
 
 impl WtVehicleExplorer {
@@ -101,6 +102,7 @@ impl WtVehicleExplorer {
             preview_pending_key: None,
             extract_status: None,
             has_started_initial_scan: false,
+            just_opened: false,
         }
     }
 
@@ -117,6 +119,7 @@ impl WtVehicleExplorer {
 
     pub fn open_explorer(&mut self, ctx: &egui::Context) {
         self.open = true;
+        self.just_opened = true;
         if !self.has_started_initial_scan && self.scan_rx.is_none() {
             self.start_scan(None, ctx);
         }
@@ -386,13 +389,22 @@ impl WtVehicleExplorer {
             self.start_scan(None, ctx);
         }
 
-        // Dim backdrop behind modal explorer
+        let mut close_clicked = false;
+        let mut keep_open = true;
+        if !self.just_opened && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            close_clicked = true;
+        }
+
+        // Dim backdrop behind modal explorer (strictly below the Foreground window)
         let screen = ctx.content_rect();
         egui::Area::new(egui::Id::unique("wt_explorer_backdrop"))
             .order(egui::Order::Middle)
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
-                ui.allocate_rect(screen, egui::Sense::click());
+                let backdrop_resp = ui.allocate_rect(screen, egui::Sense::click());
+                if !self.just_opened && backdrop_resp.clicked() {
+                    close_clicked = true;
+                }
                 ui.painter().rect_filled(
                     screen,
                     0.0,
@@ -403,7 +415,6 @@ impl WtVehicleExplorer {
         let win_w = (screen.width() * 0.88).clamp(820.0, 1140.0);
         let win_h = (screen.height() * 0.86).clamp(540.0, 740.0);
         let inner_w = win_w - 28.0;
-        let mut close_clicked = false;
         let mut browse_clicked = false;
         let mut rescan_clicked = false;
         let mut trigger_extract: Option<(VehicleCatalogEntry, ExplorerLoadAction)> = None;
@@ -411,6 +422,8 @@ impl WtVehicleExplorer {
 
         egui::Window::new("War Thunder Model Explorer")
             .id(egui::Id::unique("wt_model_explorer_win"))
+            .order(egui::Order::Foreground)
+            .open(&mut keep_open)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
@@ -461,7 +474,11 @@ impl WtVehicleExplorer {
                             },
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Skip to Editor").clicked() {
+                            if ui
+                                .button("Back to Editor")
+                                .on_hover_text("Return to your current project (Esc)")
+                                .clicked()
+                            {
                                 close_clicked = true;
                             }
                             if ui
@@ -1241,9 +1258,10 @@ impl WtVehicleExplorer {
                 });
             });
 
-        if close_clicked {
+        if close_clicked || !keep_open {
             self.open = false;
         }
+        self.just_opened = false;
         if rescan_clicked {
             self.start_scan(self.selected_wt_dir.clone(), ctx);
         }

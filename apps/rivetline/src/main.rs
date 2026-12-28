@@ -1047,7 +1047,7 @@ impl RivetlineApp {
     }
 
     fn handle_hotkeys(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() {
+        if self.explorer.open || ctx.egui_wants_keyboard_input() {
             return;
         }
         let mut do_undo = false;
