@@ -21,4 +21,5 @@ wt-blk = { workspace = true }
 wt-dds = { workspace = true }
 wt-model-bridge = { workspace = true }
 wt-project = { workspace = true }
+wt-updater = { workspace = true }
 wt-viewport = { workspace = true }

@@ -140,9 +140,47 @@ enum Commands {
     },
     /// Print all available MCP tool names and descriptions
     Tools,
+    /// Check GitHub Releases for a newer Rivetline version
+    CheckUpdate {
+        /// Include prerelease builds (release candidates)
+        #[arg(long)]
+        prerelease: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate, sign, or verify Ed25519 release checksum signatures
+    UpdateKey {
+        #[command(subcommand)]
+        action: UpdateKeyAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum UpdateKeyAction {
+    /// Generate a new Ed25519 signing keypair (refuses to write inside the repository)
+    New {
+        /// Output path for the private key file (must be outside the repo)
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Sign `<folder>/SHA256SUMS.txt` into `<folder>/SHA256SUMS.txt.sig`
+    Sign {
+        /// Folder containing `SHA256SUMS.txt`
+        folder: PathBuf,
+        /// Optional path to private key file (defaults to `UPDATE_SIGNING_KEY` env var)
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+    },
+    /// Verify `<folder>/SHA256SUMS.txt.sig` against the pinned public key(s)
+    Verify {
+        /// Folder containing `SHA256SUMS.txt` and `SHA256SUMS.txt.sig`
+        folder: PathBuf,
+    },
 }
 
 fn main() -> Result<()> {
+    wt_updater::mark_command_line_tool();
     let cli = Cli::parse();
     match cli.command {
         Commands::Inspect { skin_dir, stats } => cmd_inspect(&skin_dir, stats),
@@ -193,6 +231,8 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Commands::CheckUpdate { prerelease, json } => cmd_check_update(prerelease, json),
+        Commands::UpdateKey { action } => cmd_update_key(action),
     }
 }
 
@@ -614,4 +654,101 @@ fn cmd_inspect_mesh(path: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn cmd_check_update(prerelease: bool, json: bool) -> Result<()> {
+    let opts = wt_updater::Options {
+        prerelease,
+        ..Default::default()
+    };
+    match wt_updater::check(&opts, None, None) {
+        Ok(Some(update)) => {
+            if json {
+                let out = serde_json::json!({
+                    "updateAvailable": true,
+                    "current": update.current.to_text(),
+                    "latest": update.version.to_text(),
+                    "tag": update.tag,
+                    "asset": update.asset.name,
+                    "url": update.asset.url,
+                    "size": update.asset.size,
+                    "published": update.published,
+                    "signedVerificationEnabled": wt_updater::UpdateKey::pinned().is_some(),
+                });
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!(
+                    "Update available: {} -> {} ({})",
+                    update.current, update.version, update.asset.name
+                );
+                if let Some(date) = &update.published {
+                    println!("Published: {date}");
+                }
+                println!("Download : {}", update.asset.url);
+                println!(
+                    "Page     : {}",
+                    wt_updater::release_page_url(wt_updater::REPOSITORY, Some(&update.tag))
+                );
+            }
+            Ok(())
+        }
+        Ok(None) => {
+            if json {
+                let out = serde_json::json!({
+                    "updateAvailable": false,
+                    "current": opts.current.to_text(),
+                });
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!("Rivetline v{} is up to date.", opts.current);
+            }
+            Ok(())
+        }
+        Err(e) => bail!("{e}"),
+    }
+}
+
+fn cmd_update_key(action: UpdateKeyAction) -> Result<()> {
+    match action {
+        UpdateKeyAction::New { out } => {
+            let repo_root = std::env::current_dir().context("determining current directory")?;
+            let public = wt_updater::keygen::generate_keypair(&repo_root, &out)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!(
+                "Private key written to {} (keep safe; store contents in GitHub secret `{}`).",
+                out.display(),
+                wt_updater::keygen::KEY_ENV
+            );
+            println!(
+                "Public key for crates/wt-updater/src/signature.rs:\n\npub const UPDATE_PUBLIC_KEYS: &[&str] = &[\"{public}\"];"
+            );
+            Ok(())
+        }
+        UpdateKeyAction::Sign { folder, key_file } => {
+            let secret = match key_file {
+                Some(file) => fs::read_to_string(&file)
+                    .with_context(|| format!("reading key file {}", file.display()))?,
+                None => std::env::var(wt_updater::keygen::KEY_ENV).map_err(|_| {
+                    anyhow::anyhow!(
+                        "set `{}` or pass --key-file <path>",
+                        wt_updater::keygen::KEY_ENV
+                    )
+                })?,
+            };
+            let public = wt_updater::keygen::sign_folder(&folder, &secret)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!(
+                "{}/{} written (public key {public})",
+                folder.display(),
+                wt_updater::SIG_FILE
+            );
+            Ok(())
+        }
+        UpdateKeyAction::Verify { folder } => {
+            let report = wt_updater::keygen::verify_folder(&folder, wt_updater::UPDATE_PUBLIC_KEYS)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("{} verified ({report})", wt_updater::SIG_FILE);
+            Ok(())
+        }
+    }
 }

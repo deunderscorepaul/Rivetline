@@ -45,6 +45,8 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
   <string>${VERSION}</string>
   <key>CFBundleVersion</key>
   <string>${VERSION}</string>
+  <key>AppFullVersion</key>
+  <string>${VERSION}</string>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>LSMinimumSystemVersion</key>

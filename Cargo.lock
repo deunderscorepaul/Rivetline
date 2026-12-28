@@ -5637,6 +5637,7 @@ dependencies = [
  "wt-dds",
  "wt-model-bridge",
  "wt-project",
+ "wt-updater",
  "wt-viewport",
 ]
 
@@ -5652,6 +5653,7 @@ dependencies = [
  "wt-dagor-pbr",
  "wt-dds",
  "wt-model-bridge",
+ "wt-updater",
 ]
 
 [[package]]
@@ -7765,6 +7767,21 @@ dependencies = [
  "ruzstd 0.8.3",
  "serde_json",
  "wt-formats",
+]
+
+[[package]]
+name = "wt-updater"
+version = "0.1.5"
+dependencies = [
+ "base64 0.23.1",
+ "dirs",
+ "ed25519-dalek",
+ "getrandom 0.4.4",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "ureq",
+ "zip",
 ]
 
 [[package]]

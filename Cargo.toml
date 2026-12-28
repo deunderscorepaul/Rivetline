@@ -8,6 +8,7 @@ members = [
     "crates/wt-project",
     "crates/wt-viewport",
     "crates/wt-automation",
+    "crates/wt-updater",
     "apps/rivetline-cli",
     "apps/rivetline",
 ]
@@ -26,6 +27,7 @@ wt-model-bridge = { path = "crates/wt-model-bridge" }
 wt-project = { path = "crates/wt-project" }
 wt-viewport = { path = "crates/wt-viewport" }
 wt-automation = { path = "crates/wt-automation" }
+wt-updater = { path = "crates/wt-updater" }
 
 # Upstream Craft App Suite crates (wrapped unmodified, no forks)
 texturecraft-core = { git = "https://github.com/storytold/texturecraft", rev = "b7ce09a0476635466e057dc75b9cc1540ddce437" }
@@ -62,6 +64,12 @@ egui = "0.37"
 egui-wgpu = "0.37"
 wgpu = "30"
 rfd = "0.17"
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier", "gzip"] }
+sha2 = "0.11"
+ed25519-dalek = "3"
+base64 = "0.23"
+dirs = "7"
+getrandom = "0.4"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

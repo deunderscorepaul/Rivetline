@@ -32,7 +32,7 @@ See [docs/mcp.md](docs/mcp.md) for full tool schemas and client setup.
 - **Safe Rust only:** `unsafe_code = "forbid"` workspace-wide.
 - **No forks:** Wrap `storytold/texturecraft`, `storytold/craft-libs`, and `patodois/wt-unpack` at pinned Git revs in root `Cargo.toml`.
 - **Crate layering (strict DAG):**
-  - L0: `wt-blk`, `wt-dds`
+  - L0: `wt-blk`, `wt-dds`, `wt-updater`
   - L1: `wt-dagor-pbr`, `wt-model-bridge`
   - L2: `wt-project`
   - L3: `wt-viewport` (GPU), `wt-automation` (headless MCP)

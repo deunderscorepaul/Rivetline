@@ -116,3 +116,91 @@ jobs:
           files: |
             ${{ env.INSTALLER_PATH }}
             ${{ env.ARCHIVE_PATH }}
+
+  finalize:
+    name: Publish Checksums, Signature & latest.json
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+      REPO: ${{ github.repository }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download release artifacts and compute SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          mkdir -p out/assets
+          gh release download "$TAG" --repo "$REPO" --dir out/assets
+          rm -f out/assets/SHA256SUMS.txt out/assets/SHA256SUMS.txt.sig out/assets/latest.json
+          (
+            cd out/assets
+            sha256sum * > ../SHA256SUMS.txt
+            : > ../assets.txt
+            for f in *; do
+              [ -f "$f" ] || continue
+              size="$(stat -c%s "$f")"
+              echo "$f $size" >> ../assets.txt
+            done
+          )
+          cat out/SHA256SUMS.txt
+
+      - name: Check signing key availability
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          if [ -n "${UPDATE_SIGNING_KEY:-}" ]; then
+            echo "HAS_SIGNING_KEY=true" >> "$GITHUB_ENV"
+          else
+            echo "HAS_SIGNING_KEY=false" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install Rust toolchain (for optional checksum signing)
+        if: env.HAS_SIGNING_KEY == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build rivetline-cli signing tool (no secrets)
+        if: env.HAS_SIGNING_KEY == 'true'
+        env:
+          GH_TOKEN: ""
+        run: |
+          set -euo pipefail
+          fresh="$(mktemp -d "$RUNNER_TEMP/update-key.XXXXXX")"
+          CARGO_TARGET_DIR="$fresh/target" cargo build --locked -p rivetline-cli
+          echo "RIVETLINE_CLI_BIN=$fresh/target/debug/rivetline-cli" >> "$GITHUB_ENV"
+
+      - name: Sign SHA256SUMS.txt (if UPDATE_SIGNING_KEY is configured)
+        env:
+          GH_TOKEN: ""
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${UPDATE_SIGNING_KEY:-}" ]; then
+            echo "::warning::UPDATE_SIGNING_KEY is not set; publishing unsigned SHA256SUMS.txt (app will link to releases page instead of auto-installing)."
+            exit 0
+          fi
+          "$RIVETLINE_CLI_BIN" update-key sign out
+          "$RIVETLINE_CLI_BIN" update-key verify out
+
+      - name: Build latest.json manifest
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          PRERELEASE="$(gh release view "$TAG" --repo "$REPO" --json isPrerelease --jq .isPrerelease)"
+          gh release view "$TAG" --repo "$REPO" --json body --jq .body > "$RUNNER_TEMP/notes.md"
+          VERSION="$VERSION" TAG="$TAG" REPO="$REPO" PRERELEASE="$PRERELEASE" \
+            DISPLAY_NAME="Rivetline" NOTES_FILE="$RUNNER_TEMP/notes.md" \
+            bash packaging/build-latest-json.sh out
+
+      - name: Upload checksums, signature, and latest.json
+        run: |
+          set -euo pipefail
+          files=(out/SHA256SUMS.txt out/latest.json)
+          if [ -f out/SHA256SUMS.txt.sig ]; then
+            files+=(out/SHA256SUMS.txt.sig)
+          fi
+          gh release upload "$TAG" --repo "$REPO" --clobber "${files[@]}"

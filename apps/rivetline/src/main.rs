@@ -6,8 +6,10 @@
 mod explorer;
 mod external_watch;
 mod theme;
+mod updater_ui;
 
 use explorer::{ExplorerOutcome, WtVehicleExplorer};
+use updater_ui::{UpdateUiAction, UpdaterUi};
 
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -409,6 +411,7 @@ struct RivetlineApp {
     show_transform_gizmo: bool,
     /// In-app War Thunder Model Explorer pre-step modal.
     explorer: WtVehicleExplorer,
+    updater_ui: UpdaterUi,
     external_watcher: Option<external_watch::ExternalFileWatcher>,
     pending_decal: Option<PendingDecal>,
     /// Use true 3D frustum projection when clicking the 3D viewport with the Decal tool.
@@ -450,7 +453,12 @@ struct RivetlineApp {
 }
 
 impl RivetlineApp {
-    fn new(cc: &eframe::CreationContext<'_>, startup: StartupOptions) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        startup: StartupOptions,
+        startup_update_note: Option<String>,
+    ) -> Self {
+        wt_updater::confirm_update();
         if let Some(render_state) = &cc.wgpu_render_state {
             ViewportRenderer::register(render_state);
         }
@@ -553,6 +561,10 @@ impl RivetlineApp {
                 && demo_capture.is_none()
                 && single_shot_capture.is_none());
 
+        if let Some(note) = &startup_update_note {
+            status_line = format!("Previous update failed: {note}");
+        }
+
         Self {
             project,
             camera,
@@ -595,6 +607,7 @@ impl RivetlineApp {
             active_gizmo_drag: None,
             show_transform_gizmo: true,
             explorer: WtVehicleExplorer::new(open_explorer_on_launch),
+            updater_ui: UpdaterUi::new(startup_update_note),
             external_watcher: None,
             pending_decal: None,
             decal_project_3d: true,
@@ -1749,6 +1762,36 @@ impl RivetlineApp {
                             self.export_wt_live_zip();
                         }
                     });
+
+                    ui.menu_button("Help", |ui| {
+                        ui.set_min_width(210.0);
+                        if ui.button("Check for Updates...").clicked() {
+                            ui.close();
+                            self.updater_ui.open_dialog(true);
+                        }
+                        if ui.button("Releases Page").clicked() {
+                            ui.close();
+                            let url = self.updater_ui.release_page_url();
+                            if let Err(e) = wt_updater::open_release_page(&url) {
+                                self.status_line = format!("Could not open releases page: {e}");
+                            }
+                        }
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Rivetline v{}",
+                                env!("CARGO_PKG_VERSION")
+                            ))
+                            .size(11.0)
+                            .color(theme::colors::TEXT_MUTED),
+                        );
+                    });
+
+                    if let Some(ver) = self.updater_ui.available_badge().map(str::to_string)
+                        && theme::accent_button(ui, &format!("Update v{ver}")).clicked()
+                    {
+                        self.updater_ui.open_dialog(false);
+                    }
 
                     if ui
                         .button(
@@ -6455,6 +6498,19 @@ impl eframe::App for RivetlineApp {
                 }
             }
         }
+        let allow_startup_check = self.demo_capture.is_none() && self.single_shot_capture.is_none();
+        if let Some(msg) = self.updater_ui.poll(&ctx, allow_startup_check) {
+            self.status_line = msg;
+        }
+        if let Some(action) = self.updater_ui.show_modal(&ctx, self.project.can_undo()) {
+            match action {
+                UpdateUiAction::Status(msg) => self.status_line = msg,
+                UpdateUiAction::QuitForInstall(msg) => {
+                    self.status_line = msg;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
         self.tick_demo_capture(&ctx);
     }
 }
@@ -6805,6 +6861,11 @@ fn load_app_icon() -> Option<Arc<egui::IconData>> {
 }
 
 fn main() -> eframe::Result<()> {
+    if wt_updater::on_start() == wt_updater::Start::Exit {
+        return Ok(());
+    }
+    let startup_update_note = wt_updater::clean_up_after_update(&wt_updater::default_stage_dir());
+
     let mut startup = StartupOptions {
         capture_dir: None,
         capture_shot: None,
@@ -6911,6 +6972,12 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Rivetline",
         options,
-        Box::new(move |cc| Ok(Box::new(RivetlineApp::new(cc, startup)))),
+        Box::new(move |cc| {
+            Ok(Box::new(RivetlineApp::new(
+                cc,
+                startup,
+                startup_update_note,
+            )))
+        }),
     )
 }
