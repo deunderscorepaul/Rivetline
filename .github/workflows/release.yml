@@ -19,7 +19,7 @@ jobs:
           - os: [self-hosted, macOS, ARM64]
             target: macos-arm64
             ext: ""
-          - os: windows-latest
+          - os: [self-hosted, Windows, X64, local-windows]
             target: windows-x86_64
             ext: ".exe"
 
@@ -44,8 +44,9 @@ jobs:
 
       - name: Package Windows archive
         if: runner.os == 'Windows'
-        shell: pwsh
+        shell: powershell
         run: |
+          Remove-Item -Recurse -Force dist, rivetline-*.zip -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target\release\rivetline.exe, target\release\rivetline-cli.exe, README.md, LICENSE-MIT, LICENSE-APACHE dist\
           Compress-Archive -Path dist\* -DestinationPath rivetline-${{ github.ref_name }}-${{ matrix.target }}.zip
