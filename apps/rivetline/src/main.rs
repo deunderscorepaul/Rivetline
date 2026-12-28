@@ -890,6 +890,52 @@ impl RivetlineApp {
         };
     }
 
+    fn apply_shape_tool_to_active(&mut self) {
+        let active_slot = self.project.active_slot;
+        let Some(active_layer) = self
+            .project
+            .slots
+            .get(active_slot)
+            .and_then(|s| s.active_layer)
+        else {
+            return;
+        };
+        let is_shape = self
+            .project
+            .slots
+            .get(active_slot)
+            .and_then(|s| s.layers.get(active_layer))
+            .is_some_and(|l| {
+                matches!(
+                    &l.kind,
+                    SkinLayerKind::Decal {
+                        shape_spec: Some(_),
+                        ..
+                    } | SkinLayerKind::ProjectedDecal3D {
+                        shape_spec: Some(_),
+                        ..
+                    }
+                )
+            });
+        if !is_shape {
+            return;
+        }
+        let new_spec = self.current_shape_spec(self.brush.color);
+        if let Some(slot) = self.project.slots.get_mut(active_slot)
+            && let Some(layer) = slot.layers.get_mut(active_layer)
+        {
+            match &mut layer.kind {
+                SkinLayerKind::Decal { shape_spec, .. }
+                | SkinLayerKind::ProjectedDecal3D { shape_spec, .. } => {
+                    *shape_spec = Some(new_spec);
+                }
+                _ => return,
+            }
+        }
+        self.project
+            .rerasterize_shape_layer(active_slot, active_layer);
+    }
+
     fn ensure_2d_uv_texture(&mut self, ctx: &egui::Context) -> Option<(egui::TextureId, [u32; 2])> {
         let slot_idx = self.project.active_slot;
         let slot = self.project.slots.get(slot_idx)?;
@@ -1627,6 +1673,7 @@ impl RivetlineApp {
                                         );
                                     }
                                     ui.add_space(4.0);
+                                    let mut shape_tool_changed = false;
                                     let col_w = ((ui.available_width() - 6.0) / 2.0).max(70.0);
                                     egui::Grid::new("vector_shape_grid")
                                         .num_columns(2)
@@ -1669,6 +1716,7 @@ impl RivetlineApp {
                                                     .clicked()
                                                 {
                                                     self.vector_shape_kind = kind;
+                                                    shape_tool_changed = true;
                                                 }
                                                 if i % 2 == 1 {
                                                     ui.end_row();
@@ -1691,7 +1739,34 @@ impl RivetlineApp {
                                             )
                                             .clicked()
                                             {
+                                                if fm == ShapeFillModeUi::Image
+                                                    && self.shape_fill_image.is_none()
+                                                {
+                                                    if let Some(d) = self.pending_decal.as_ref() {
+                                                        self.shape_fill_image =
+                                                            Some(PendingDecal {
+                                                                name: d.name.clone(),
+                                                                image: d.image.clone(),
+                                                            });
+                                                    } else if let Some(path) = rfd::FileDialog::new()
+                                                        .add_filter(
+                                                            "Images",
+                                                            &["png", "webp", "tga", "jpg", "jpeg"],
+                                                        )
+                                                        .pick_file()
+                                                        && let Ok(img) = read_texture(&path)
+                                                    {
+                                                        let name = path
+                                                            .file_name()
+                                                            .and_then(|s| s.to_str())
+                                                            .unwrap_or("fill.png")
+                                                            .to_string();
+                                                        self.shape_fill_image =
+                                                            Some(PendingDecal { name, image: img });
+                                                    }
+                                                }
                                                 self.shape_fill_mode = fm;
+                                                shape_tool_changed = true;
                                             }
                                         }
                                     });
@@ -1721,6 +1796,7 @@ impl RivetlineApp {
                                                         .to_string();
                                                     self.shape_fill_image =
                                                         Some(PendingDecal { name, image: img });
+                                                    shape_tool_changed = true;
                                                 }
                                                 if let Some(d) = self.pending_decal.as_ref()
                                                     && ui.small_button("Use Decal Image").clicked()
@@ -1729,6 +1805,7 @@ impl RivetlineApp {
                                                         name: d.name.clone(),
                                                         image: d.image.clone(),
                                                     });
+                                                    shape_tool_changed = true;
                                                 }
                                             });
                                             if let Some(ref fi) = self.shape_fill_image {
@@ -1756,37 +1833,50 @@ impl RivetlineApp {
                                                         .selected_text(self.shape_image_fit.label())
                                                         .show_ui(ui, |ui| {
                                                             for f in ShapeImageFit::ALL {
-                                                                ui.selectable_value(
-                                                                    &mut self.shape_image_fit,
-                                                                    f,
-                                                                    f.label(),
-                                                                );
+                                                                if ui
+                                                                    .selectable_value(
+                                                                        &mut self.shape_image_fit,
+                                                                        f,
+                                                                        f.label(),
+                                                                    )
+                                                                    .changed()
+                                                                {
+                                                                    shape_tool_changed = true;
+                                                                }
                                                             }
                                                         });
                                                     ui.end_row();
                                                     ui.label("Scale");
-                                                    ui.add(egui::Slider::new(
-                                                        &mut self.shape_image_scale,
-                                                        0.2..=4.0,
-                                                    ));
+                                                    shape_tool_changed |= ui
+                                                        .add(egui::Slider::new(
+                                                            &mut self.shape_image_scale,
+                                                            0.2..=4.0,
+                                                        ))
+                                                        .changed();
                                                     ui.end_row();
                                                     ui.label("Rotate °");
-                                                    ui.add(egui::Slider::new(
-                                                        &mut self.shape_image_rotation,
-                                                        -180.0..=180.0,
-                                                    ));
+                                                    shape_tool_changed |= ui
+                                                        .add(egui::Slider::new(
+                                                            &mut self.shape_image_rotation,
+                                                            -180.0..=180.0,
+                                                        ))
+                                                        .changed();
                                                     ui.end_row();
                                                     ui.label("Offset X");
-                                                    ui.add(egui::Slider::new(
-                                                        &mut self.shape_image_offset[0],
-                                                        -1.0..=1.0,
-                                                    ));
+                                                    shape_tool_changed |= ui
+                                                        .add(egui::Slider::new(
+                                                            &mut self.shape_image_offset[0],
+                                                            -1.0..=1.0,
+                                                        ))
+                                                        .changed();
                                                     ui.end_row();
                                                     ui.label("Offset Y");
-                                                    ui.add(egui::Slider::new(
-                                                        &mut self.shape_image_offset[1],
-                                                        -1.0..=1.0,
-                                                    ));
+                                                    shape_tool_changed |= ui
+                                                        .add(egui::Slider::new(
+                                                            &mut self.shape_image_offset[1],
+                                                            -1.0..=1.0,
+                                                        ))
+                                                        .changed();
                                                     ui.end_row();
                                                 });
                                         }
@@ -1802,25 +1892,34 @@ impl RivetlineApp {
                                                     .selected_text(self.shape_camo_preset.label())
                                                     .show_ui(ui, |ui| {
                                                         for p in CamoPreset::ALL {
-                                                            ui.selectable_value(
-                                                                &mut self.shape_camo_preset,
-                                                                p,
-                                                                p.label(),
-                                                            );
+                                                            if ui
+                                                                .selectable_value(
+                                                                    &mut self.shape_camo_preset,
+                                                                    p,
+                                                                    p.label(),
+                                                                )
+                                                                .changed()
+                                                            {
+                                                                shape_tool_changed = true;
+                                                            }
                                                         }
                                                     });
                                                     ui.end_row();
                                                     ui.label("Scale");
-                                                    ui.add(egui::Slider::new(
-                                                        &mut self.shape_camo_scale,
-                                                        1.0..=24.0,
-                                                    ));
+                                                    shape_tool_changed |= ui
+                                                        .add(egui::Slider::new(
+                                                            &mut self.shape_camo_scale,
+                                                            1.0..=24.0,
+                                                        ))
+                                                        .changed();
                                                     ui.end_row();
                                                     ui.label("Seed");
-                                                    ui.add(egui::Slider::new(
-                                                        &mut self.shape_camo_seed,
-                                                        0..=9999,
-                                                    ));
+                                                    shape_tool_changed |= ui
+                                                        .add(egui::Slider::new(
+                                                            &mut self.shape_camo_seed,
+                                                            0..=9999,
+                                                        ))
+                                                        .changed();
                                                     ui.end_row();
                                                 });
                                         }
@@ -1832,16 +1931,20 @@ impl RivetlineApp {
                                         .spacing([8.0, 4.0])
                                         .show(ui, |ui| {
                                             ui.label("Border px");
-                                            ui.add(egui::Slider::new(
-                                                &mut self.shape_outline_px,
-                                                0.0..=64.0,
-                                            ));
+                                            shape_tool_changed |= ui
+                                                .add(egui::Slider::new(
+                                                    &mut self.shape_outline_px,
+                                                    0.0..=64.0,
+                                                ))
+                                                .changed();
                                             ui.end_row();
 
                                             ui.label("Border #");
-                                            ui.color_edit_button_srgb(
-                                                &mut self.shape_outline_color,
-                                            );
+                                            shape_tool_changed |= ui
+                                                .color_edit_button_srgb(
+                                                    &mut self.shape_outline_color,
+                                                )
+                                                .changed();
                                             ui.end_row();
 
                                             ui.label("Corners");
@@ -1849,11 +1952,16 @@ impl RivetlineApp {
                                                 .selected_text(self.shape_border_join.label())
                                                 .show_ui(ui, |ui| {
                                                     for j in ShapeBorderJoin::ALL {
-                                                        ui.selectable_value(
-                                                            &mut self.shape_border_join,
-                                                            j,
-                                                            j.label(),
-                                                        );
+                                                        if ui
+                                                            .selectable_value(
+                                                                &mut self.shape_border_join,
+                                                                j,
+                                                                j.label(),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            shape_tool_changed = true;
+                                                        }
                                                     }
                                                 });
                                             ui.end_row();
@@ -1861,23 +1969,30 @@ impl RivetlineApp {
                                             if self.vector_shape_kind == VectorShapeKind::RoundedRect
                                             {
                                                 ui.label("Radius");
-                                                ui.add(egui::Slider::new(
-                                                    &mut self.shape_corner_radius,
-                                                    0.04..=0.8,
-                                                ));
+                                                shape_tool_changed |= ui
+                                                    .add(egui::Slider::new(
+                                                        &mut self.shape_corner_radius,
+                                                        0.04..=0.8,
+                                                    ))
+                                                    .changed();
                                                 ui.end_row();
                                             }
 
                                             ui.label("Opacity");
-                                            ui.add(egui::Slider::new(
-                                                &mut self.brush.opacity,
-                                                0.05..=1.0,
-                                            ));
+                                            shape_tool_changed |= ui
+                                                .add(egui::Slider::new(
+                                                    &mut self.brush.opacity,
+                                                    0.05..=1.0,
+                                                ))
+                                                .changed();
                                             ui.end_row();
                                         });
+                                    if shape_tool_changed {
+                                        self.apply_shape_tool_to_active();
+                                    }
                                     ui.label(
                                         egui::RichText::new(
-                                            "Click 3D model or drag on 2D UV to insert shape as a movable decal layer. Edit fill & border live in the Layer Inspector.",
+                                            "Click 3D model or drag on 2D UV to insert a shape. Changes above update the selected shape live.",
                                         )
                                         .size(10.5)
                                         .color(theme::colors::TEXT_SECONDARY),
@@ -2070,6 +2185,7 @@ impl RivetlineApp {
                         });
 
                         // 2. Paint.NET Colors & PBR Channels Card
+                        let prev_pri_color = self.brush.color;
                         theme::section_card(ui, "Colors & PBR Channels", |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -2153,6 +2269,12 @@ impl RivetlineApp {
                                         }
                                     }
                                 });
+                            if self.brush.color != prev_pri_color
+                                && self.active_tool == ActiveTool::Shape
+                                && self.shape_fill_mode == ShapeFillModeUi::Solid
+                            {
+                                self.apply_shape_tool_to_active();
+                            }
 
                             ui.add_space(4.0);
                             ui.separator();
@@ -3063,31 +3185,56 @@ impl RivetlineApp {
                                                 255,
                                             ]),
                                             ShapeFillModeUi::Image => {
-                                                if let Some(ref fi) = self.shape_fill_image {
-                                                    ShapeFillKind::Image {
-                                                        source_name: fi.name.clone(),
-                                                        image: Arc::new(fi.image.clone()),
-                                                        fit: self.shape_image_fit,
-                                                        scale: self.shape_image_scale,
-                                                        offset: self.shape_image_offset,
-                                                        rotation_deg: self.shape_image_rotation,
-                                                    }
+                                                let picked = if let Some(ref fi) =
+                                                    self.shape_fill_image
+                                                {
+                                                    Some((
+                                                        fi.name.clone(),
+                                                        Arc::new(fi.image.clone()),
+                                                    ))
                                                 } else if let Some(ref d) = self.pending_decal {
+                                                    self.shape_fill_image = Some(PendingDecal {
+                                                        name: d.name.clone(),
+                                                        image: d.image.clone(),
+                                                    });
+                                                    Some((
+                                                        d.name.clone(),
+                                                        Arc::new(d.image.clone()),
+                                                    ))
+                                                } else if let Some(path) = rfd::FileDialog::new()
+                                                    .add_filter(
+                                                        "Images",
+                                                        &["png", "webp", "tga", "jpg", "jpeg"],
+                                                    )
+                                                    .pick_file()
+                                                    && let Ok(img) = read_texture(&path)
+                                                {
+                                                    let name = path
+                                                        .file_name()
+                                                        .and_then(|s| s.to_str())
+                                                        .unwrap_or("fill.png")
+                                                        .to_string();
+                                                    let arc = Arc::new(img.clone());
+                                                    self.shape_fill_image = Some(PendingDecal {
+                                                        name: name.clone(),
+                                                        image: img,
+                                                    });
+                                                    Some((name, arc))
+                                                } else {
+                                                    None
+                                                };
+                                                if let Some((source_name, image)) = picked {
                                                     ShapeFillKind::Image {
-                                                        source_name: d.name.clone(),
-                                                        image: Arc::new(d.image.clone()),
+                                                        source_name,
+                                                        image,
                                                         fit: self.shape_image_fit,
                                                         scale: self.shape_image_scale,
                                                         offset: self.shape_image_offset,
                                                         rotation_deg: self.shape_image_rotation,
                                                     }
                                                 } else {
-                                                    ShapeFillKind::Solid([
-                                                        self.brush.color[0],
-                                                        self.brush.color[1],
-                                                        self.brush.color[2],
-                                                        255,
-                                                    ])
+                                                    // User canceled file picker — keep current fill unchanged
+                                                    continue;
                                                 }
                                             }
                                             ShapeFillModeUi::Camo => {
@@ -3227,6 +3374,61 @@ impl RivetlineApp {
                         {
                             self.project
                                 .rerasterize_shape_layer(active_slot, active_idx);
+                            let synced_spec = self
+                                .project
+                                .slots
+                                .get(active_slot)
+                                .and_then(|s| s.layers.get(active_idx))
+                                .and_then(|l| match &l.kind {
+                                    SkinLayerKind::Decal { shape_spec, .. }
+                                    | SkinLayerKind::ProjectedDecal3D { shape_spec, .. } => {
+                                        shape_spec.clone()
+                                    }
+                                    _ => None,
+                                });
+                            if let Some(spec) = synced_spec {
+                                self.vector_shape_kind = spec.kind;
+                                self.shape_outline_px = spec.outline_width_px;
+                                self.shape_outline_color = [
+                                    spec.outline_color[0],
+                                    spec.outline_color[1],
+                                    spec.outline_color[2],
+                                ];
+                                self.shape_border_join = spec.border_join;
+                                self.shape_corner_radius = spec.corner_radius_frac;
+                                match spec.fill {
+                                    ShapeFillKind::Solid(_) => {
+                                        self.shape_fill_mode = ShapeFillModeUi::Solid;
+                                    }
+                                    ShapeFillKind::Image {
+                                        fit,
+                                        scale,
+                                        offset,
+                                        rotation_deg,
+                                        ..
+                                    } => {
+                                        self.shape_fill_mode = ShapeFillModeUi::Image;
+                                        self.shape_image_fit = fit;
+                                        self.shape_image_scale = scale;
+                                        self.shape_image_offset = offset;
+                                        self.shape_image_rotation = rotation_deg;
+                                    }
+                                    ShapeFillKind::ProceduralCamo {
+                                        preset,
+                                        scale,
+                                        seed,
+                                        ..
+                                    } => {
+                                        self.shape_fill_mode = ShapeFillModeUi::Camo;
+                                        self.shape_camo_preset = preset;
+                                        self.shape_camo_scale = scale;
+                                        self.shape_camo_seed = seed;
+                                    }
+                                    ShapeFillKind::None => {
+                                        self.shape_fill_mode = ShapeFillModeUi::None;
+                                    }
+                                }
+                            }
                         }
                         if let Some((act, idx)) = layer_action {
                             match act {
