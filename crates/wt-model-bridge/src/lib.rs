@@ -55,7 +55,7 @@ pub struct DiscoveredVehicle {
 /// On Windows, queries Steam & Gaijin registry keys, parses `libraryfolders.vdf` (prioritizing
 /// War Thunder app ID `236390`), and scans all available drive letters.
 pub fn detect_war_thunder_dirs() -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
+    let mut candidates: Vec<PathBuf> = Vec::new();
 
     #[cfg(target_os = "windows")]
     {
@@ -147,6 +147,15 @@ pub fn detect_war_thunder_dirs() -> Vec<PathBuf> {
         candidates.push(PathBuf::from(
             "/Applications/WarThunderLauncher.app/Contents/WarThunder.app/Contents/Resources/game",
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let h = PathBuf::from(home);
+            candidates.push(h.join(".local/share/Steam/steamapps/common/War Thunder"));
+            candidates.push(h.join(".steam/steam/steamapps/common/War Thunder"));
+        }
     }
 
     let mut seen = std::collections::HashSet::new();
