@@ -4,6 +4,7 @@
 //! and `patodois/wt-unpack` (via `wt-model-bridge`) without forking.
 
 mod explorer;
+mod external_watch;
 mod theme;
 
 use explorer::{ExplorerOutcome, WtVehicleExplorer};
@@ -365,6 +366,7 @@ struct RivetlineApp {
     show_transform_gizmo: bool,
     /// In-app War Thunder Model Explorer pre-step modal.
     explorer: WtVehicleExplorer,
+    external_watcher: Option<external_watch::ExternalFileWatcher>,
     pending_decal: Option<PendingDecal>,
     /// Use true 3D frustum projection when clicking the 3D viewport with the Decal tool.
     decal_project_3d: bool,
@@ -534,6 +536,7 @@ impl RivetlineApp {
             active_gizmo_drag: None,
             show_transform_gizmo: true,
             explorer: WtVehicleExplorer::new(open_explorer_on_launch),
+            external_watcher: None,
             pending_decal: None,
             decal_project_3d: true,
             decal_mirror_x: false,
@@ -563,6 +566,7 @@ impl RivetlineApp {
     }
 
     fn open_skin_dir(&mut self, dir: &Path, ctx: &egui::Context) {
+        self.external_watcher = None;
         let dir_buf = dir.to_path_buf();
         let label = dir
             .file_name()
@@ -581,6 +585,7 @@ impl RivetlineApp {
     }
 
     fn open_wtskin(&mut self, path: &Path, ctx: &egui::Context) {
+        self.external_watcher = None;
         let path_buf = path.to_path_buf();
         let label = path
             .file_name()
@@ -596,6 +601,193 @@ impl RivetlineApp {
             let _ = tx.send(res);
             ctx_clone.request_repaint();
         });
+    }
+
+    fn start_external_edit_slot(&mut self, ctx: &egui::Context) {
+        let slot_idx = self.project.active_slot;
+        let Some(slot) = self.project.slots.get(slot_idx) else {
+            return;
+        };
+        let tex = match slot.export_color_texture() {
+            Ok(t) => t,
+            Err(e) => {
+                self.status_line = format!("External edit export failed: {e:#}");
+                return;
+            }
+        };
+        let stem = format!("{}_{}", self.project.title, slot.id);
+        let path = match external_watch::stage_temp_png(&stem, &tex) {
+            Ok(p) => p,
+            Err(e) => {
+                self.status_line = format!("Could not stage temp PNG: {e:#}");
+                return;
+            }
+        };
+        let open_err = external_watch::open_in_default_editor(&path).err();
+        let watcher = external_watch::ExternalFileWatcher::start(
+            path.clone(),
+            external_watch::WatchTarget::SlotPaintLayer {
+                slot_idx,
+                layer_name: "External Edit (Live)".into(),
+            },
+            ctx.clone(),
+        );
+        self.external_watcher = Some(watcher);
+        self.status_line = match open_err {
+            None => format!(
+                "Watching {} — save in your editor to reload live",
+                path.display()
+            ),
+            Some(e) => format!(
+                "Watching {} (could not auto-open editor: {e})",
+                path.display()
+            ),
+        };
+    }
+
+    fn start_external_edit_decal(&mut self, ctx: &egui::Context) {
+        let slot_idx = self.project.active_slot;
+        let Some(slot) = self.project.slots.get(slot_idx) else {
+            return;
+        };
+        let Some(layer_idx) = slot.active_layer else {
+            self.status_line = "Select a decal/shape layer first".into();
+            return;
+        };
+        let Some(layer) = slot.layers.get(layer_idx) else {
+            return;
+        };
+        let (img, label) = match &layer.kind {
+            SkinLayerKind::Decal { image, .. } | SkinLayerKind::ProjectedDecal3D { image, .. } => {
+                (Arc::clone(image), layer.name.clone())
+            }
+            _ => {
+                self.status_line = "Active layer is not a decal or shape layer".into();
+                return;
+            }
+        };
+        let stem = format!("{}_{}_decal", self.project.title, label);
+        let path = match external_watch::stage_temp_png(&stem, &img) {
+            Ok(p) => p,
+            Err(e) => {
+                self.status_line = format!("Could not stage decal PNG: {e:#}");
+                return;
+            }
+        };
+        let open_err = external_watch::open_in_default_editor(&path).err();
+        let watcher = external_watch::ExternalFileWatcher::start(
+            path.clone(),
+            external_watch::WatchTarget::DecalLayer {
+                slot_idx,
+                layer_idx,
+            },
+            ctx.clone(),
+        );
+        self.external_watcher = Some(watcher);
+        self.status_line = match open_err {
+            None => format!(
+                "Watching decal {} — save in your editor to reload live",
+                path.display()
+            ),
+            Some(e) => format!(
+                "Watching {} (could not auto-open editor: {e})",
+                path.display()
+            ),
+        };
+    }
+
+    fn start_watch_existing_file(&mut self, path: PathBuf, ctx: &egui::Context) {
+        let slot_idx = self.project.active_slot;
+        let tex = match wt_dds::read_texture(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                self.status_line = format!("Failed reading {}: {e:#}", path.display());
+                return;
+            }
+        };
+        self.project.push_undo_for_slot(slot_idx);
+        if let Some(slot) = self.project.slots.get_mut(slot_idx) {
+            slot.apply_external_rgba("External Edit (Live)", &tex);
+            self.project.refresh_active_damage_previews();
+            self.uv_preview_cache = None;
+        }
+        let watcher = external_watch::ExternalFileWatcher::start(
+            path.clone(),
+            external_watch::WatchTarget::SlotPaintLayer {
+                slot_idx,
+                layer_name: "External Edit (Live)".into(),
+            },
+            ctx.clone(),
+        );
+        self.external_watcher = Some(watcher);
+        self.status_line = format!("Live-watching {} (auto-reloads on save)", path.display());
+    }
+
+    fn apply_watch_reload(
+        &mut self,
+        target: external_watch::WatchTarget,
+        path: &Path,
+        tex: wt_dds::RgbaTexture,
+    ) {
+        match target {
+            external_watch::WatchTarget::SlotPaintLayer {
+                slot_idx,
+                layer_name,
+            } => {
+                if slot_idx < self.project.slots.len() {
+                    self.project.push_undo_for_slot(slot_idx);
+                    self.project.slots[slot_idx].apply_external_rgba(&layer_name, &tex);
+                    self.project.refresh_active_damage_previews();
+                    self.uv_preview_cache = None;
+                    self.status_line = format!(
+                        "Live-reloaded {} ({}x{})",
+                        path.file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("texture"),
+                        tex.width,
+                        tex.height
+                    );
+                }
+            }
+            external_watch::WatchTarget::DecalLayer {
+                slot_idx,
+                layer_idx,
+            } => {
+                if slot_idx < self.project.slots.len() {
+                    self.project.push_undo_for_slot(slot_idx);
+                    if self.project.slots[slot_idx].replace_decal_image(layer_idx, tex) {
+                        self.project.refresh_active_damage_previews();
+                        self.uv_preview_cache = None;
+                        self.status_line = format!(
+                            "Live-reloaded decal {}",
+                            path.file_name().and_then(|s| s.to_str()).unwrap_or("decal")
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn poll_external_watch(&mut self) {
+        let events = match self.external_watcher.as_mut() {
+            Some(w) => w.poll(),
+            None => return,
+        };
+        for ev in events {
+            match ev {
+                external_watch::WatchEvent::Reloaded {
+                    target,
+                    path,
+                    texture,
+                } => self.apply_watch_reload(target, &path, texture),
+                external_watch::WatchEvent::Error { path, message } => {
+                    self.status_line = format!(
+                        "Watch decode error ({}): {message}",
+                        path.file_name().and_then(|s| s.to_str()).unwrap_or("file")
+                    );
+                }
+            }
+        }
     }
 
     fn poll_background_load(&mut self) {
@@ -1295,6 +1487,16 @@ impl RivetlineApp {
                                 Path::new("samples/Leopard 2A4 HK416 GFL 4K DDS"),
                                 &ctx,
                             );
+                        }
+                        if ui.button("Watch External Texture (Live)...").clicked() {
+                            let ctx = ui.ctx().clone();
+                            ui.close();
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter("Textures", &["png", "tga", "dds"])
+                                .pick_file()
+                            {
+                                self.start_watch_existing_file(path, &ctx);
+                            }
                         }
                         ui.separator();
                         if ui.button("Save Project (.wtskin)...").clicked() {
@@ -3680,6 +3882,148 @@ impl RivetlineApp {
                             self.project.remove_layer_at(active_slot, idx);
                         }
 
+                        // 2b. External Editor Live File-Watch Round-Trip
+                        let mut ext_action: Option<&'static str> = None;
+                        let active_is_decal = self
+                            .project
+                            .slots
+                            .get(active_slot)
+                            .and_then(|s| s.active_layer.and_then(|i| s.layers.get(i)))
+                            .is_some_and(|l| {
+                                matches!(
+                                    l.kind,
+                                    SkinLayerKind::Decal { .. }
+                                        | SkinLayerKind::ProjectedDecal3D { .. }
+                                )
+                            });
+                        theme::section_card(ui, "External Editor (Live Watch)", |ui| {
+                            if let Some(ref w) = self.external_watcher {
+                                let fname = w
+                                    .path
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("file");
+                                ui.horizontal(|ui| {
+                                    theme::badge_pill(
+                                        ui,
+                                        "LIVE WATCHING",
+                                        theme::colors::SUCCESS,
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(format!("{} reload(s)", w.reload_count))
+                                            .size(11.0)
+                                            .color(theme::colors::TEXT_MUTED),
+                                    );
+                                });
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(fname)
+                                            .size(11.5)
+                                            .monospace()
+                                            .color(theme::colors::TEXT_PRIMARY),
+                                    )
+                                    .truncate(),
+                                );
+                                if let Some(ref err) = w.last_error {
+                                    ui.label(
+                                        egui::RichText::new(err)
+                                            .size(10.5)
+                                            .color(theme::colors::WARNING),
+                                    );
+                                }
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("Open").clicked() {
+                                        ext_action = Some("open");
+                                    }
+                                    if ui.small_button("Reload").clicked() {
+                                        ext_action = Some("reload");
+                                    }
+                                    if ui.small_button("Stop").clicked() {
+                                        ext_action = Some("stop");
+                                    }
+                                });
+                            } else {
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .small_button("Edit Slot in Editor")
+                                        .on_hover_text(
+                                            "Export active slot PNG, open in default editor, and auto-reload on save",
+                                        )
+                                        .clicked()
+                                    {
+                                        ext_action = Some("edit_slot");
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            active_is_decal,
+                                            egui::Button::new("Edit Active Decal").small(),
+                                        )
+                                        .on_hover_text(
+                                            "Export selected decal/shape PNG and auto-reload on save",
+                                        )
+                                        .clicked()
+                                    {
+                                        ext_action = Some("edit_decal");
+                                    }
+                                    if ui
+                                        .small_button("Watch File...")
+                                        .on_hover_text(
+                                            "Watch any existing PNG/TGA/DDS file and live-apply changes",
+                                        )
+                                        .clicked()
+                                    {
+                                        ext_action = Some("watch_file");
+                                    }
+                                });
+                            }
+                        });
+                        if let Some(action) = ext_action {
+                            let ctx = ui.ctx().clone();
+                            match action {
+                                "edit_slot" => self.start_external_edit_slot(&ctx),
+                                "edit_decal" => self.start_external_edit_decal(&ctx),
+                                "watch_file" => {
+                                    if let Some(path) = rfd::FileDialog::new()
+                                        .add_filter("Textures", &["png", "tga", "dds"])
+                                        .pick_file()
+                                    {
+                                        self.start_watch_existing_file(path, &ctx);
+                                    }
+                                }
+                                "open" => {
+                                    if let Some(ref w) = self.external_watcher
+                                        && let Err(e) = external_watch::open_in_default_editor(&w.path)
+                                    {
+                                        self.status_line = format!("Failed opening editor: {e}");
+                                    }
+                                }
+                                "reload" => {
+                                    let reloaded = self.external_watcher.as_mut().map(|w| {
+                                        (
+                                            w.target.clone(),
+                                            w.path.clone(),
+                                            w.reload_now(),
+                                        )
+                                    });
+                                    if let Some((target, path, res)) = reloaded {
+                                        match res {
+                                            Ok(tex) => self.apply_watch_reload(target, &path, tex),
+                                            Err(e) => {
+                                                self.status_line =
+                                                    format!("Reload failed: {e:#}");
+                                            }
+                                        }
+                                    }
+                                }
+                                "stop" => {
+                                    self.external_watcher = None;
+                                    self.status_line = "Stopped external file watch".into();
+                                }
+                                _ => {}
+                            }
+                        }
+
                         // 3. Multi-Variant `.blk` Card
                         theme::section_card(
                             ui,
@@ -5211,6 +5555,7 @@ impl eframe::App for RivetlineApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_background_load();
+        self.poll_external_watch();
         self.handle_hotkeys(&ctx);
         self.render_top_bar(ui);
         let status_frame = egui::Frame::new()
@@ -5257,6 +5602,7 @@ impl eframe::App for RivetlineApp {
                     match proj.attach_vehicle_pack(&wtveh_path) {
                         Ok(()) => {
                             self.project = proj;
+                            self.external_watcher = None;
                             self.viewport_sync.invalidate_all();
                             self.uv_preview_cache = None;
                             self.frame_camera();

@@ -2317,6 +2317,89 @@ impl TextureSlot {
             &normal_rgb,
         )?)
     }
+
+    /// Apply an externally edited RGBA texture to a named Paint layer (creating it if absent).
+    /// Resizes via Lanczos3 when dimensions differ from this slot.
+    pub fn apply_external_rgba(&mut self, layer_name: &str, tex: &RgbaTexture) -> usize {
+        let rgba_bytes = if tex.width == self.width && tex.height == self.height {
+            tex.data.clone()
+        } else if let Some(img) = RgbaImage::from_raw(tex.width, tex.height, tex.data.clone()) {
+            image::imageops::resize(
+                &img,
+                self.width,
+                self.height,
+                image::imageops::FilterType::Lanczos3,
+            )
+            .into_raw()
+        } else {
+            tex.data.clone()
+        };
+
+        let target_idx = self
+            .layers
+            .iter()
+            .position(|l| l.name == layer_name && matches!(l.kind, SkinLayerKind::Paint { .. }));
+        let idx = match target_idx {
+            Some(i) => i,
+            None => {
+                self.layers
+                    .push(SkinLayer::new_paint(layer_name, self.width, self.height));
+                self.layers.len() - 1
+            }
+        };
+
+        if let Some(layer) = self.layers.get_mut(idx) {
+            layer.visible = true;
+            if let SkinLayerKind::Paint {
+                color_rgba,
+                camo_mask_ca,
+                ..
+            } = &mut layer.kind
+            {
+                let expected = (self.width as usize) * (self.height as usize) * 4;
+                if rgba_bytes.len() == expected {
+                    color_rgba.copy_from_slice(&rgba_bytes);
+                    for (px_i, chunk) in color_rgba.chunks_exact(4).enumerate() {
+                        let a = chunk[3];
+                        camo_mask_ca[px_i * 2] = 0;
+                        camo_mask_ca[px_i * 2 + 1] = a;
+                    }
+                }
+            }
+        }
+
+        self.active_layer = Some(idx);
+        self.recomposite();
+        idx
+    }
+
+    /// Replace the image of an existing `Decal` or `ProjectedDecal3D` layer, preserving height
+    /// and updating width to match the new image aspect ratio.
+    pub fn replace_decal_image(&mut self, layer_idx: usize, tex: RgbaTexture) -> bool {
+        let aspect = (tex.width as f32 / tex.height.max(1) as f32).clamp(0.05, 20.0);
+        let Some(layer) = self.layers.get_mut(layer_idx) else {
+            return false;
+        };
+        let replaced = match &mut layer.kind {
+            SkinLayerKind::Decal {
+                image, scale_uv, ..
+            } => {
+                *image = Arc::new(tex);
+                scale_uv[0] = (scale_uv[1] * aspect).clamp(0.001, 4.0);
+                true
+            }
+            SkinLayerKind::ProjectedDecal3D { image, size_m, .. } => {
+                *image = Arc::new(tex);
+                size_m[0] = (size_m[1] * aspect).clamp(0.002, 40.0);
+                true
+            }
+            _ => false,
+        };
+        if replaced {
+            self.recomposite();
+        }
+        replaced
+    }
 }
 
 /// One `.blk` variant target to write on export (supports multi-variant folders like JAS39A/C/Hungary/SA/Thailand).
@@ -5037,5 +5120,36 @@ mod tests {
         assert!(blk.contains("saab_ja37di_n_dmg*"));
         assert!(blk.contains("saab_ja37di_n_dmg.png"));
         let _ = fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn external_rgba_roundtrip_updates_paint_layer_and_resizes() {
+        let base_c =
+            RgbaTexture::new(64, 64, vec![100, 100, 100, 255].repeat(64 * 64)).expect("base");
+        let mut slot = TextureSlot::from_base_textures(
+            "airframe".into(),
+            "Airframe".into(),
+            VehiclePart::Airframe,
+            TextureRole::AlbedoColor,
+            Some(&base_c),
+            None,
+            Some("plane_c.dds".into()),
+            Some("plane_n.dds".into()),
+        );
+        let exact =
+            RgbaTexture::new(64, 64, vec![10, 200, 40, 255].repeat(64 * 64)).expect("exact");
+        let idx1 = slot.apply_external_rgba("External Edit (Live)", &exact);
+        assert_eq!(slot.active_layer, Some(idx1));
+        assert_eq!(&slot.composited_albedo_rgba[0..4], &[10, 200, 40, 0]);
+        let count_after_first = slot.layers.len();
+
+        // Resized update must reuse the same named layer idempotently.
+        let resized = RgbaTexture::new(32, 32, vec![220, 50, 30, 255].repeat(32 * 32)).expect("32");
+        let idx2 = slot.apply_external_rgba("External Edit (Live)", &resized);
+        assert_eq!(idx2, idx1);
+        assert_eq!(slot.layers.len(), count_after_first);
+        assert_eq!(slot.composited_albedo_rgba[0], 220);
+        assert_eq!(slot.composited_albedo_rgba[1], 50);
+        assert_eq!(slot.composited_albedo_rgba[2], 30);
     }
 }

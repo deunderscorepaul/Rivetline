@@ -135,7 +135,7 @@ cargo build --release --workspace
 - [x] **Phase 4:** Parallel AO, Curvature, World Height & Up-Normal mesh map baker powering automatic bare-metal edge chipping, crevice grime, lower-hull mud & dust, and top dust/frost weathering.
 - [x] **Phase 5:** Built-in Vector Text Tool (`skrifa` + `tiny-skia`), 25-tool MCP server (`rivetline-cli mcp`), verified `.wtveh` auto-binding on real aircraft & tank packs, one-click `UserSkins` quick re-export (`Cmd/Ctrl+E`), and WT Live `.zip` bundles.
 - [x] **Phase 6a:** Aircraft battle-damage skin textures (`_c_dmg` / `_n_dmg`) auto-generation (factory mask transfer + procedural bullet holes/scorch/bent normals), `.blk` auto-wiring, and live intact/damaged 3D & 2D viewport toggle.
-- [ ] **Phase 6b (v2):** External editor live file-watch round-trip.
+- [x] **Phase 6b:** External editor live file-watch round-trip (edit active slot, decal, or any PNG/TGA/DDS in Photoshop/GIMP/Krita/Paint.NET and auto-reload on save).
 
 ---
 
