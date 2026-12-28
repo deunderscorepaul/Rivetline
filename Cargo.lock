@@ -5622,7 +5622,7 @@ dependencies = [
 
 [[package]]
 name = "rivetline"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "craft",
@@ -5643,7 +5643,7 @@ dependencies = [
 
 [[package]]
 name = "rivetline-cli"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "clap",
@@ -7657,7 +7657,7 @@ dependencies = [
 
 [[package]]
 name = "wt-automation"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "glam 0.30.10",
@@ -7672,7 +7672,7 @@ dependencies = [
 
 [[package]]
 name = "wt-blk"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "serde",
  "thiserror 2.0.24",
@@ -7680,7 +7680,7 @@ dependencies = [
 
 [[package]]
 name = "wt-dagor-pbr"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "glam 0.30.10",
  "rayon",
@@ -7690,7 +7690,7 @@ dependencies = [
 
 [[package]]
 name = "wt-dds"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "ddsfile",
  "image",
@@ -7714,7 +7714,7 @@ dependencies = [
 
 [[package]]
 name = "wt-model-bridge"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "glam 0.30.10",
@@ -7734,7 +7734,7 @@ dependencies = [
 
 [[package]]
 name = "wt-project"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "glam 0.30.10",
@@ -7771,7 +7771,7 @@ dependencies = [
 
 [[package]]
 name = "wt-updater"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "base64 0.23.1",
  "dirs",
@@ -7786,7 +7786,7 @@ dependencies = [
 
 [[package]]
 name = "wt-viewport"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "bytemuck",
  "egui",
